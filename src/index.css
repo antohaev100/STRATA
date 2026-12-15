@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Bricolage Grotesque', system-ui, sans-serif;
+    --font-body: 'DM Sans', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-body);
+    background-color: #181614;
+    color: #f5efe6;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom tactile range slider matched to warm travertine/terracotta world palette */
+input[type='range'].strata-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(245, 239, 230, 0.16);
+  outline: none;
+}
+
+input[type='range'].strata-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 3px;
+  background: #e67e4c;
+  border: 1.5px solid #f5efe6;
+  cursor: pointer;
+}
+
+input[type='range'].strata-range::-moz-range-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 3px;
+  background: #e67e4c;
+  border: 1.5px solid #f5efe6;
+  cursor: pointer;
+}

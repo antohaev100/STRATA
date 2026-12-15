@@ -1,0 +1,6 @@
+{
+  "name": "STRATA — Rust WebGPU Voxel Engine",
+  "description": "High-performance destructible voxel sandbox powered by Rust WebAssembly, WebGPU WGSL ray-traced lighting, ray-traced acoustics, and multithreaded SharedArrayBuffer workers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

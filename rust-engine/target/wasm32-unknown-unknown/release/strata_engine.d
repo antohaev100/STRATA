@@ -1,0 +1,1 @@
+/app/applet/rust-engine/target/wasm32-unknown-unknown/release/strata_engine.wasm: /app/applet/rust-engine/src/audio_rt.rs /app/applet/rust-engine/src/lib.rs /app/applet/rust-engine/src/mesher.rs /app/applet/rust-engine/src/physics.rs /app/applet/rust-engine/src/world.rs
