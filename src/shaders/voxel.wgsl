@@ -23,7 +23,7 @@ struct VsOut {
   @location(0) worldPos: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) color: vec3<f32>,
-  @location(3) meta: vec3<f32>,       // x = ao, y = mat_id, z = fallback_sun
+  @location(3) voxelMeta: vec3<f32>,  // x = ao, y = mat_id, z = fallback_sun
 };
 
 @vertex
@@ -38,7 +38,7 @@ fn vs_main(v: VsIn) -> VsOut {
   out.worldPos = p;
   out.normal = v.normMat.xyz;
   out.color = v.colLight.rgb;
-  out.meta = vec3<f32>(v.posAo.w, v.normMat.w, v.colLight.w);
+  out.voxelMeta = vec3<f32>(v.posAo.w, v.normMat.w, v.colLight.w);
   return out;
 }
 
@@ -164,8 +164,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let N = normalize(in.normal);
   let V = normalize(u.cameraPos.xyz - in.worldPos);
   let sunDir = normalize(u.sunDir.xyz);
-  let matId = u32(round(in.meta.y));
-  let vertexAo = in.meta.x;
+  let matId = u32(round(in.voxelMeta.y));
+  let vertexAo = in.voxelMeta.x;
 
   let sunEl = clamp(sunDir.y, 0.05, 1.0);
   let golden = smoothstep(0.55, 0.15, sunEl);
