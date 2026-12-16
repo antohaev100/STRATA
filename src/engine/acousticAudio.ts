@@ -1,6 +1,7 @@
 // Ray-Traced Web Audio Acoustic Synthesizer
 // Driven in real time by Rust 3D DDA acoustic ray tracing metrics (wall occlusion LPF, 6 stereo early reflection taps, dynamic RT60 reverb)
 
+import { ProceduralMusicEngine, type MusicEnvironmentInput, type MusicEventType } from './proceduralMusic';
 import type { EngineSettings } from './settings';
 
 export interface AcousticMetricsSnapshot {
@@ -25,6 +26,9 @@ interface EarlyTapNode {
 export class RayTracedAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private analyserBuf = new Float32Array(256);
+  private sfxGain: GainNode | null = null;
   private busInput: GainNode | null = null;
   private directLpf: BiquadFilterNode | null = null;
   private directPanner: StereoPannerNode | null = null;
@@ -37,6 +41,9 @@ export class RayTracedAudioEngine {
 
   private lastIrRt60 = -1;
   private lastBeaconPingTime = 0;
+  private isPlaying = false;
+
+  public readonly music = new ProceduralMusicEngine();
 
   public metrics: AcousticMetricsSnapshot = {
     directGain: 0.7,
@@ -67,8 +74,17 @@ export class RayTracedAudioEngine {
 
     const master = ctx.createGain();
     master.gain.value = settings.muted ? 0 : settings.masterVolume;
-    master.connect(ctx.destination);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    master.connect(analyser);
+    analyser.connect(ctx.destination);
     this.masterGain = master;
+    this.analyser = analyser;
+
+    const sfx = ctx.createGain();
+    sfx.gain.value = settings.sfxVolume;
+    sfx.connect(master);
+    this.sfxGain = sfx;
 
     const bus = ctx.createGain();
     this.busInput = bus;
@@ -83,7 +99,7 @@ export class RayTracedAudioEngine {
     bus.connect(lpf);
     lpf.connect(pan);
     pan.connect(dGain);
-    dGain.connect(master);
+    dGain.connect(sfx);
     this.directLpf = lpf;
     this.directPanner = pan;
     this.directGainNode = dGain;
@@ -104,7 +120,7 @@ export class RayTracedAudioEngine {
       delay.connect(filter);
       filter.connect(panner);
       panner.connect(gain);
-      gain.connect(master);
+      gain.connect(sfx);
       this.earlyTaps.push({ delay, filter, panner, gain });
     }
 
@@ -114,9 +130,13 @@ export class RayTracedAudioEngine {
     revGain.gain.value = 0.22;
     bus.connect(conv);
     conv.connect(revGain);
-    revGain.connect(master);
+    revGain.connect(sfx);
     this.convolver = conv;
     this.reverbGain = revGain;
+
+    // Attach procedural adaptive music engine (routed to master + ray-traced acoustics convolver)
+    this.music.attach(ctx, master, conv);
+    this.music.setPlaybackState(this.isPlaying, settings.musicEnabled, settings.musicVolume, settings.muted);
 
     // Pre-generate 1s white noise buffer for procedural impact/explosion bursts
     const len = ctx.sampleRate;
@@ -157,11 +177,34 @@ export class RayTracedAudioEngine {
     this.convolver.buffer = buf;
   }
 
+  public setPlaying(playing: boolean, settings: EngineSettings): void {
+    this.isPlaying = playing;
+    this.music.setPlaybackState(playing, settings.musicEnabled, settings.musicVolume, settings.muted);
+  }
+
+  public updateMusicEnvironment(env: MusicEnvironmentInput): void {
+    this.music.updateEnvironment(env);
+  }
+
+  public notifyMusicEvent(type: MusicEventType, intensity = 1.0): void {
+    this.music.notifyEvent(type, intensity);
+  }
+
   public applySettings(settings: EngineSettings): void {
+    this.music.setPlaybackState(
+      this.isPlaying,
+      settings.musicEnabled,
+      settings.musicVolume,
+      settings.muted,
+    );
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
-    const vol = settings.muted || settings.audioPreset === 'off' ? 0 : settings.masterVolume;
+    const vol = settings.muted ? 0 : settings.masterVolume;
     this.masterGain.gain.setTargetAtTime(vol, now, 0.03);
+    if (this.sfxGain) {
+      const sfxVol = settings.audioPreset === 'off' ? settings.sfxVolume * 0.6 : settings.sfxVolume;
+      this.sfxGain.gain.setTargetAtTime(sfxVol, now, 0.03);
+    }
   }
 
   public applyRayTracedMetrics(raw: Float32Array, settings: EngineSettings): void {
@@ -184,11 +227,12 @@ export class RayTracedAudioEngine {
     const now = this.ctx.currentTime;
     const rtEnabled = settings.audioPreset !== 'off';
 
-    // Update early reflection taps
+    // Update early reflection taps (count dynamically scaled by settings.audioEarlyTaps 0..6)
+    const activeTaps = rtEnabled && settings.earlyReflections ? Math.max(0, Math.min(6, settings.audioEarlyTaps)) : 0;
     for (let i = 0; i < 6; i++) {
       const tap = this.earlyTaps[i];
       const delayS = raw[8 + i * 3];
-      const gain = rtEnabled && settings.earlyReflections ? raw[8 + i * 3 + 1] : 0;
+      const gain = i < activeTaps ? raw[8 + i * 3 + 1] : 0;
       const pan = raw[8 + i * 3 + 2];
       tap.delay.delayTime.setTargetAtTime(Math.max(0.008, Math.min(0.35, delayS)), now, 0.05);
       tap.gain.gain.setTargetAtTime(gain * 0.55, now, 0.05);
@@ -210,8 +254,25 @@ export class RayTracedAudioEngine {
     this.playBeaconChime(settings, false);
   }
 
+  public getOutputTelemetry(): { contextState: string; rmsLevel: number } {
+    if (!this.ctx || !this.analyser) {
+      return { contextState: 'uninitialized', rmsLevel: 0 };
+    }
+    this.analyser.getFloatTimeDomainData(this.analyserBuf);
+    let sumSq = 0;
+    for (let i = 0; i < this.analyserBuf.length; i++) {
+      const v = this.analyserBuf[i];
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / this.analyserBuf.length);
+    return {
+      contextState: this.ctx.state,
+      rmsLevel: Number(Math.min(1, rms * 6.0).toFixed(3)),
+    };
+  }
+
   public playBeaconChime(settings: EngineSettings, boosted = true): void {
-    if (!this.ctx || !this.masterGain || settings.muted || settings.audioPreset === 'off') return;
+    if (!this.ctx || !this.sfxGain || settings.muted || settings.audioPreset === 'off') return;
     const ctx = this.ctx;
     const now = ctx.currentTime;
 
@@ -241,7 +302,7 @@ export class RayTracedAudioEngine {
     osc2.connect(env);
     env.connect(lpf);
     lpf.connect(pan);
-    pan.connect(this.masterGain);
+    pan.connect(this.sfxGain);
 
     // Also feed wet reflections & reverb bus
     if (this.busInput) {
@@ -376,6 +437,7 @@ export class RayTracedAudioEngine {
   }
 
   public dispose(): void {
+    this.music.dispose();
     void this.ctx?.close();
     this.ctx = null;
   }

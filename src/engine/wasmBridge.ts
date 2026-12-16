@@ -6,6 +6,9 @@ export interface StrataWasmExports {
   get_world_ptr: () => number;
   get_world_len: () => number;
   set_world_seed: (seed: number) => void;
+  get_origin_cx: () => number;
+  get_origin_cz: () => number;
+  set_world_origin: (cx: number, cz: number) => void;
   mesh_chunk: (
     cx: number,
     cz: number,
@@ -15,6 +18,42 @@ export interface StrataWasmExports {
     bakeRtShadows: number,
     shadowMaxDist: number,
   ) => number;
+  mesh_chunk_lod: (
+    cx: number,
+    cz: number,
+    lod: number,
+    sunX: number,
+    sunY: number,
+    sunZ: number,
+    bakeRtShadows: number,
+    shadowMaxDist: number,
+  ) => number;
+  mesh_chunk_hybrid: (
+    cx: number,
+    cz: number,
+    lod: number,
+    terrainSmooth: number,
+    sunX: number,
+    sunY: number,
+    sunZ: number,
+    bakeRtShadows: number,
+    shadowMaxDist: number,
+  ) => number;
+  mesh_brick_hybrid: (
+    cx: number,
+    cy: number,
+    cz: number,
+    lod: number,
+    terrainSmooth: number,
+    sunX: number,
+    sunY: number,
+    sunZ: number,
+    bakeRtShadows: number,
+    shadowMaxDist: number,
+  ) => number;
+  mesh_far_block: (bx: number, bz: number) => number;
+  mesh_far_block_lod: (bx: number, bz: number, tier: number) => number;
+  sample_voxel_at: (x: number, y: number, z: number) => number;
   get_mesh_ptr: () => number;
   get_mesh_float_len: () => number;
   raycast_view: (
@@ -31,6 +70,9 @@ export interface StrataWasmExports {
     speed: number,
   ) => void;
   set_debris_cap: (cap: number) => void;
+  set_particle_budget: (cap: number) => void;
+  get_particles_ptr: () => number;
+  get_particles_count: () => number;
   set_player_look: (yaw: number, pitch: number) => void;
   set_fly_mode: (enabled: number) => void;
   set_beacon_pos: (x: number, y: number, z: number) => void;

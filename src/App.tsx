@@ -11,16 +11,28 @@ import {
 import type { ToolId } from './engine/materials';
 import { createDefaultSettings, type EngineSettings } from './engine/settings';
 
+const INITIAL_SETTINGS = createDefaultSettings(
+  typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 4,
+);
+
 const INITIAL_HUD: HudSnapshot = {
   ready: false,
   error: null,
   backend: 'WebGPU (WGSL Ray-Traced)',
+  gpuLabel: 'Detecting...',
+  detectedPreset: 'low',
   usingSharedArrayBuffer: false,
   activeThreads: 0,
   fps: 0,
   seed: 1042,
   voxelsEdited: 0,
   activeDebris: 0,
+  activeParticles: 0,
+  totalVertices: 0,
+  lodCounts: [0, 0, 0, 0, 0, 64],
+  playerPos: [0, 10, 0],
+  originCx: -4,
+  originCz: -4,
   flyMode: false,
   pointerLocked: false,
   targetHit: false,
@@ -35,6 +47,33 @@ const INITIAL_HUD: HudSnapshot = {
     meanFreePath: 14,
     tracedRays: 64,
   },
+  audioOutput: {
+    contextState: 'uninitialized',
+    rmsLevel: 0,
+  },
+  music: {
+    active: false,
+    theme: 'Valley Breeze',
+    scale: 'C Lydian',
+    bpm: 84,
+    tension: 0,
+    lastEvent: 'Ambient Exploration',
+  },
+  dynamicQuality: {
+    masterBudget: 0.78,
+    levels: {
+      lighting: 0.78,
+      geometry: 0.78,
+      audio: 0.78,
+      particles: 0.78,
+      resolution: 0.78,
+    },
+    smoothedFps: 60,
+    smoothedFrameMs: 16.67,
+    targetFrameMs: 16.67,
+    status: 'holding',
+  },
+  effectiveSettings: INITIAL_SETTINGS,
 };
 
 export default function App() {

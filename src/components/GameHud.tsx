@@ -109,14 +109,45 @@ export const GameHud: React.FC<GameHudProps> = ({
                 {acousticSpace} · {hud.acoustic.rt60.toFixed(1)}s
               </div>
             </div>
+            {settings.musicEnabled && (
+              <div className="hidden md:block pl-4 border-l border-[#F5EFE6]/12">
+                <div className="text-[10px] tracking-[0.14em] uppercase text-[#C7BA9F]">Score</div>
+                <div className="font-mono-num text-sm font-medium text-[#E9C98E] leading-tight mt-0.5">
+                  {hud.music.theme} · {hud.music.bpm} BPM
+                </div>
+              </div>
+            )}
           </div>
-          <div className="mt-1.5 flex items-center gap-2 text-[11px] font-mono-num text-[#C7BA9F]/85">
-            <span>{hud.fps} FPS</span>
-            <span aria-hidden="true">·</span>
-            <span>{hud.activeThreads}T</span>
-            <span aria-hidden="true">·</span>
-            <span>{settings.preset.replace('_', ' ')}</span>
-          </div>
+          {settings.showFps && (
+            <div
+              data-testid="hud-fps-readout"
+              className="mt-1.5 flex items-center gap-2 text-[11px] font-mono-num text-[#C7BA9F]/90"
+            >
+              <span className="text-[#F7F1E7] font-semibold">
+                {hud.fps} FPS
+              </span>
+              {settings.qualityMode === 'auto_fps' && (
+                <>
+                  <span aria-hidden="true">/</span>
+                  <span className="text-[#8ED6C7]">{settings.targetFps} tgt</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#F5B443]">
+                    Q {Math.round(hud.dynamicQuality.masterBudget * 100)}%
+                  </span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span>{hud.activeThreads}T</span>
+              <span aria-hidden="true">·</span>
+              <span>{(hud.totalVertices / 1000).toFixed(1)}k verts</span>
+              {settings.qualityMode === 'manual' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Manual</span>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Top-Right Utility Controls (Square SVG Icon Buttons) */}
@@ -219,6 +250,77 @@ export const GameHud: React.FC<GameHudProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Live Debug Telemetry Overlay (top-right, toggled in Settings -> Debug & Visuals) */}
+      {(settings.showDebugHud || settings.debugRenderMode !== 'lit') && (
+        <div
+          data-testid="debug-hud-overlay"
+          className="fixed right-4 md:right-5 top-[72px] z-10 w-64 bg-[#161311]/88 border border-[#F5EFE6]/16 rounded-md px-3 py-2.5 text-[11px] font-mono-num text-[#E7DDD0] shadow-[0_8px_24px_rgba(0,0,0,0.45)] space-y-1.5"
+        >
+          <div className="flex items-center justify-between border-b border-[#F5EFE6]/10 pb-1">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8ED6C7]">
+              Debug Inspector
+            </span>
+            {settings.debugRenderMode !== 'lit' && (
+              <span className="px-1.5 py-0.5 rounded bg-[#D96B43]/30 text-[#FFB89E] text-[10px] uppercase">
+                {settings.debugRenderMode}
+              </span>
+            )}
+          </div>
+          {settings.showDebugHud && (() => {
+            const [px, py, pz] = hud.playerPos;
+            const cx = Math.floor(px / 3.2);
+            const cz = Math.floor(pz / 3.2);
+            const bx = Math.floor(px / 32);
+            const bz = Math.floor(pz / 32);
+            const eff = hud.effectiveSettings;
+            return (
+              <div className="space-y-1 text-[10.5px] leading-snug">
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">Pos (m)</span>
+                  <span>{px.toFixed(1)}, {py.toFixed(1)}, {pz.toFixed(1)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">Chunk / Block</span>
+                  <span>({cx},{cz}) · B({bx},{bz})</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">10cm Portal</span>
+                  <span>({hud.originCx},{hud.originCz}) → 8×8</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">Frame / Gov</span>
+                  <span>
+                    {hud.dynamicQuality.smoothedFrameMs.toFixed(1)}ms · Q {Math.round(hud.dynamicQuality.masterBudget * 100)}%
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">LODs / View</span>
+                  <span className="text-[#F5B443]">{hud.lodCounts.join('/')} · {Math.round(eff.viewDistance)}m</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">RT Light / GI</span>
+                  <span>{eff.rtShadowSamples.toFixed(1)} shd · {eff.rtGiRays.toFixed(1)} GI</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">Surf / Smooth</span>
+                  <span>{Math.round(eff.surfaceDetail * 100)}% / {Math.round(eff.terrainSmooth * 100)}%</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">Particles</span>
+                  <span>{hud.activeParticles}/{eff.particleBudget} · {hud.activeDebris}d</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#B8AC99]">Audio RT</span>
+                  <span className="text-[#8ED6C7]">
+                    {eff.audioRayCount}r×{eff.audioMaxBounces}b · {Math.round(hud.acoustic.enclosure * 100)}% enc
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
 
       {/* Exact Center Viewport Crosshair */}
       <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">

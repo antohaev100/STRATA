@@ -5,7 +5,7 @@
 // - Room enclosure, mean free path, RT60 late reverb decay, and sky escape ratio
 // - Exported 3D ray segments for optional in-world Acoustic Ray Visualizer
 
-use crate::world::{is_solid, raycast_dda, World, MATERIALS, MAT_AIR};
+use crate::world::{is_solid, raycast_dda, World, INV_VOXEL_SCALE, MATERIALS, MAT_AIR};
 
 pub const MAX_VIS_SEGMENTS: usize = 160;
 // Each segment: [x0, y0, z0, x1, y1, z1, energy, bounce]
@@ -67,19 +67,19 @@ impl AcousticSolver {
 
         let direct_pan = (ddx * rx_vec + ddz * rz_vec).clamp(-1.0, 1.0);
 
-        // March along direct path counting solid occluder voxels (for realistic wall muffling)
-        let steps = (dist * 1.5).ceil().min(120.0) as i32;
+        // March along direct path counting solid occluder sub-voxels (scaled to meter thickness)
+        let steps = (dist * 2.5).ceil().min(180.0) as i32;
         let mut solid_hits = 0.0f32;
         let mut total_abs = 0.0f32;
         for s in 1..steps {
             let t = (s as f32 / steps as f32) * dist;
-            let px = (lx + ddx * t).floor() as i32;
-            let py = (ly + ddy * t).floor() as i32;
-            let pz = (lz + ddz * t).floor() as i32;
+            let px = ((lx + ddx * t) * INV_VOXEL_SCALE).floor() as i32;
+            let py = ((ly + ddy * t) * INV_VOXEL_SCALE).floor() as i32;
+            let pz = ((lz + ddz * t) * INV_VOXEL_SCALE).floor() as i32;
             let m = world.get(px, py, pz);
             if is_solid(m) {
-                solid_hits += 1.0;
-                total_abs += MATERIALS[(m & 15) as usize].absorption;
+                solid_hits += 0.5;
+                total_abs += MATERIALS[(m & 15) as usize].absorption * 0.5;
             }
         }
 

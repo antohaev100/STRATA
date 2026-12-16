@@ -8,7 +8,8 @@ import {
   type RenderFrameInput,
   type StrataRenderer,
 } from './rendererTypes';
-import type { ChunkMeshResult } from './workerPool';
+import { DEBUG_RENDER_MODE_INDEX } from './settings';
+import type { ChunkMeshResult, FarBlockMeshResult } from './workerPool';
 
 const SKY_VS = `#version 300 es
 precision highp float;
@@ -46,11 +47,12 @@ void main() {
   vec3 sunTint = mix(vec3(1.0, 0.96, 0.86), vec3(1.0, 0.72, 0.40), golden);
   sky += sunTint * (pow(sunDot, 10.0) * mix(0.28, 0.65, golden) + smoothstep(0.9985, 0.9996, sunDot) * 3.8);
 
-  if (uSunDir.w > 0.5 && rayDir.y > 0.04) {
+  float skyDetail = clamp(uSunDir.w, 0.0, 1.0);
+  if (skyDetail > 0.05 && rayDir.y > 0.04) {
     vec2 uv = rayDir.xz / (rayDir.y + 0.18) * 1.4 + vec2(uCamPos.w * 0.008, uCamPos.w * 0.003);
     float w1 = sin(uv.x * 1.7 + sin(uv.y * 1.3)) * 0.5 + 0.5;
-    float w2 = sin(uv.x * 3.9 - uv.y * 2.7) * 0.5 + 0.5;
-    float cirrus = smoothstep(0.62, 0.92, w1 * 0.65 + w2 * 0.35) * smoothstep(0.04, 0.24, rayDir.y) * 0.22;
+    float w2 = skyDetail > 0.35 ? (sin(uv.x * 3.9 - uv.y * 2.7) * 0.5 + 0.5) : 0.5;
+    float cirrus = smoothstep(0.62, 0.92, w1 * 0.65 + w2 * 0.35) * smoothstep(0.04, 0.24, rayDir.y) * (0.24 * skyDetail);
     sky = mix(sky, mix(vec3(0.98, 0.97, 0.95), sunTint, 0.35), cirrus);
   }
   if (rayDir.y < 0.0) {
@@ -98,6 +100,9 @@ uniform vec4 uCamPos;
 uniform vec4 uSunDir;
 uniform vec4 uRtParams; // x=shadowSamples, y=giRays, z=aoMode, w=skyPhys
 uniform vec4 uBeaconPos;
+uniform int uDebugMode;
+uniform float uViewDist;
+uniform vec2 uWorldOrigin;
 
 vec3 acesToneMap(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
@@ -107,7 +112,14 @@ void main() {
   vec3 N = normalize(vNormal);
   vec3 V = normalize(uCamPos.xyz - vWorldPos);
   vec3 sunDir = normalize(uSunDir.xyz);
-  int matId = int(floor(vMeta.y + 0.5));
+  int rawMat = int(floor(vMeta.y + 0.5));
+  bool isFarTile = rawMat >= 128;
+  int matId = rawMat - (isFarTile ? 128 : 0);
+  vec2 localXZ = vWorldPos.xz - uWorldOrigin;
+  bool inNearWindow = localXZ.x >= 0.0 && localXZ.x < 25.6 && localXZ.y >= 0.0 && localXZ.y < 25.6;
+  if (isFarTile && inNearWindow) {
+    discard;
+  }
   float vertexAo = vMeta.x;
   float rtSun = vMeta.z;
 
@@ -131,10 +143,12 @@ void main() {
   }
 
   float ndotl = max(dot(N, sunDir), 0.0);
-  float shadowVis = (uRtParams.x > 0.5) ? rtSun : 1.0;
+  float shadowVis = mix(1.0, rtSun, clamp(uRtParams.x, 0.0, 1.0));
 
-  float aoMode = uRtParams.z;
-  float aoFactor = (aoMode < 0.5) ? 1.0 : (aoMode > 1.5 ? mix(vertexAo, vertexAo * vertexAo, 0.42) : vertexAo);
+  float aoStrength = clamp(uRtParams.z, 0.0, 2.0);
+  float aoFactor = (aoStrength <= 1.0)
+    ? mix(1.0, vertexAo, aoStrength)
+    : mix(vertexAo, vertexAo * vertexAo, (aoStrength - 1.0) * 0.45);
 
   vec3 groundBounce = mix(vec3(0.18, 0.16, 0.13), vec3(0.24, 0.20, 0.16), clamp(uRtParams.y / 8.0, 0.0, 1.0));
   vec3 ambientLight = mix(groundBounce, skyColor * 0.62, N.y * 0.5 + 0.5);
@@ -157,8 +171,33 @@ void main() {
   }
 
   float dist = length(uCamPos.xyz - vWorldPos);
-  float fogT = clamp((dist - 44.0) / 96.0, 0.0, 1.0);
-  float fogFactor = fogT * fogT * (3.0 - 2.0 * fogT) * 0.72;
+  if (uDebugMode == 1) {
+    fragColor = vec4(clamp(N * 0.5 + 0.5, 0.0, 1.0), 1.0);
+    return;
+  } else if (uDebugMode == 2) {
+    fragColor = vec4(vec3(shadowVis), 1.0);
+    return;
+  } else if (uDebugMode == 3) {
+    fragColor = vec4(pow(acesToneMap(ambientLight * 1.45), vec3(1.0 / 2.2)), 1.0);
+    return;
+  } else if (uDebugMode == 4) {
+    fragColor = vec4(vec3(clamp(aoFactor, 0.0, 1.0)), 1.0);
+    return;
+  } else if (uDebugMode == 5) {
+    float h = fract(float(matId) * 0.61803399);
+    vec3 mCol = clamp(abs(fract(vec3(h, h + 0.333, h + 0.667)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    fragColor = vec4(mCol * (0.55 + 0.45 * ndotl), 1.0);
+    return;
+  } else if (uDebugMode == 6) {
+    float d = 1.0 - clamp(dist / max(18.0, uViewDist), 0.0, 1.0);
+    fragColor = vec4(vec3(d), 1.0);
+    return;
+  }
+  float vd = max(18.0, uViewDist);
+  float fogStart = vd * 0.48;
+  float fogEnd = vd * 1.05;
+  float fogT = clamp((dist - fogStart) / max(4.0, fogEnd - fogStart), 0.0, 1.0);
+  float fogFactor = fogT * fogT * (3.0 - 2.0 * fogT) * 0.90;
   vec3 finalColor = mix(litColor, horizonColor, fogFactor);
 
   vec3 mapped = pow(acesToneMap(finalColor * 1.05), vec3(1.0 / 2.2));
@@ -239,9 +278,21 @@ interface GlChunkSlot {
   vao: WebGLVertexArrayObject;
   vbo: WebGLBuffer;
   vertexCount: number;
+  cx: number;
+  cy: number;
+  cz: number;
 }
 
-const MAX_LINE_VERTS = 420;
+interface GlFarSlot {
+  vao: WebGLVertexArrayObject;
+  vbo: WebGLBuffer;
+  vertexCount: number;
+  bx: number;
+  bz: number;
+  tier: number;
+}
+
+const MAX_LINE_VERTS = 4096;
 
 function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
   const vs = gl.createShader(gl.VERTEX_SHADER)!;
@@ -270,6 +321,7 @@ function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string
 
 export class WebGlStrataRenderer implements StrataRenderer {
   public readonly backend = 'WebGL2 (Vertex-RT Fallback)' as const;
+  public readonly gpuLabel: string;
   public readonly isSoftware: boolean;
   public readonly needsCpuShadowBake = true;
 
@@ -285,6 +337,7 @@ export class WebGlStrataRenderer implements StrataRenderer {
 
   private skyVao: WebGLVertexArrayObject;
   private chunks: GlChunkSlot[];
+  private farBlocks = new Map<string, GlFarSlot>();
   private debrisVao: WebGLVertexArrayObject;
   private debrisInstVbo: WebGLBuffer;
   private debrisCubeVbo: WebGLBuffer;
@@ -312,6 +365,7 @@ export class WebGlStrataRenderer implements StrataRenderer {
 
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const rendererStr = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    this.gpuLabel = rendererStr || 'WebGL2 Renderer';
     this.isSoftware = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererStr);
 
     this.skyProg = compileProgram(gl, SKY_VS, SKY_FS);
@@ -321,8 +375,8 @@ export class WebGlStrataRenderer implements StrataRenderer {
 
     this.skyVao = gl.createVertexArray()!;
 
-    // 36 chunk VAOs
-    this.chunks = Array.from({ length: 36 }, () => {
+    // 576 3D octree brick VAOs (8x9x8 toroidal slots)
+    this.chunks = Array.from({ length: 576 }, () => {
       const vao = gl.createVertexArray()!;
       const vbo = gl.createBuffer()!;
       gl.bindVertexArray(vao);
@@ -333,7 +387,7 @@ export class WebGlStrataRenderer implements StrataRenderer {
       gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 48, 16);
       gl.enableVertexAttribArray(2);
       gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 32);
-      return { vao, vbo, vertexCount: 0 };
+      return { vao, vbo, vertexCount: 0, cx: 0, cy: 0, cz: 0 };
     });
 
     // Instanced debris VAO
@@ -349,7 +403,7 @@ export class WebGlStrataRenderer implements StrataRenderer {
 
     this.debrisInstVbo = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.debrisInstVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, 512 * 16 * 4, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, (512 + 1024) * 16 * 4, gl.DYNAMIC_DRAW);
     gl.enableVertexAttribArray(2);
     gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 64, 0);
     gl.vertexAttribDivisor(2, 1);
@@ -393,12 +447,51 @@ export class WebGlStrataRenderer implements StrataRenderer {
   public uploadChunkMeshes(chunks: ChunkMeshResult[]): void {
     const gl = this.gl;
     for (const c of chunks) {
-      const idx = c.cx + c.cz * 6;
+      const idx = c.slot;
       if (idx < 0 || idx >= this.chunks.length) continue;
       const slot = this.chunks[idx];
+      slot.cx = c.cx;
+      slot.cy = c.cy ?? 0;
+      slot.cz = c.cz;
       slot.vertexCount = c.vertexCount;
       gl.bindBuffer(gl.ARRAY_BUFFER, slot.vbo);
       gl.bufferData(gl.ARRAY_BUFFER, c.data, gl.DYNAMIC_DRAW);
+    }
+  }
+
+  public uploadFarBlockMeshes(blocks: FarBlockMeshResult[], keepKeys: Set<string>): void {
+    const gl = this.gl;
+    for (const [k, entry] of this.farBlocks) {
+      if (!keepKeys.has(k)) {
+        gl.deleteVertexArray(entry.vao);
+        gl.deleteBuffer(entry.vbo);
+        this.farBlocks.delete(k);
+      }
+    }
+    for (const b of blocks) {
+      if (!keepKeys.has(b.key)) continue;
+      let entry = this.farBlocks.get(b.key);
+      if (!entry) {
+        const vao = gl.createVertexArray()!;
+        const vbo = gl.createBuffer()!;
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 48, 0);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 48, 16);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 32);
+        gl.bindVertexArray(null);
+        entry = { vao, vbo, vertexCount: 0, bx: b.bx, bz: b.bz, tier: b.tier };
+        this.farBlocks.set(b.key, entry);
+      }
+      entry.bx = b.bx;
+      entry.bz = b.bz;
+      entry.tier = b.tier;
+      entry.vertexCount = b.vertexCount;
+      gl.bindBuffer(gl.ARRAY_BUFFER, entry.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, b.data, gl.DYNAMIC_DRAW);
     }
   }
 
@@ -407,7 +500,9 @@ export class WebGlStrataRenderer implements StrataRenderer {
     const aspect = this.width / Math.max(1, this.height);
     const fovRad = (frame.settings.fov * Math.PI) / 180;
 
-    mat4Perspective(this.projMat, fovRad, aspect, 0.12, 220.0, false);
+    const viewDist = Math.max(18, frame.settings.viewDistance);
+    const farPlane = Math.max(260.0, (viewDist + Math.max(0, frame.eyeY - 20) * 2.0) * 1.45);
+    mat4Perspective(this.projMat, fovRad, aspect, 0.12, farPlane, false);
     mat4LookAt(
       this.viewMat,
       frame.eyeX, frame.eyeY, frame.eyeZ,
@@ -416,9 +511,8 @@ export class WebGlStrataRenderer implements StrataRenderer {
     mat4Multiply(this.vpMat, this.projMat, this.viewMat);
     mat4Invert(this.invVpMat, this.vpMat);
 
-    const aoCode =
-      frame.settings.aoMode === 'off' ? 0 : frame.settings.aoMode === 'vertex' ? 1 : 2;
-    const skyPhys = frame.settings.skyQuality === 'physical' ? 1 : 0;
+    const aoStrength = frame.settings.aoStrength;
+    const skyDetail = frame.settings.skyDetail;
 
     gl.viewport(0, 0, this.width, this.height);
     gl.clearColor(0.62, 0.76, 0.88, 1.0);
@@ -429,7 +523,7 @@ export class WebGlStrataRenderer implements StrataRenderer {
     gl.disable(gl.CULL_FACE);
     gl.useProgram(this.skyProg);
     gl.uniformMatrix4fv(gl.getUniformLocation(this.skyProg, 'uInvViewProj'), false, this.invVpMat);
-    gl.uniform4f(gl.getUniformLocation(this.skyProg, 'uSunDir'), frame.sunDir[0], frame.sunDir[1], frame.sunDir[2], skyPhys);
+    gl.uniform4f(gl.getUniformLocation(this.skyProg, 'uSunDir'), frame.sunDir[0], frame.sunDir[1], frame.sunDir[2], skyDetail);
     gl.uniform4f(gl.getUniformLocation(this.skyProg, 'uCamPos'), frame.eyeX, frame.eyeY, frame.eyeZ, frame.time);
     gl.bindVertexArray(this.skyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -447,41 +541,86 @@ export class WebGlStrataRenderer implements StrataRenderer {
       gl.getUniformLocation(this.voxelProg, 'uRtParams'),
       frame.settings.rtShadowSamples,
       frame.settings.rtGiRays,
-      aoCode,
-      skyPhys,
+      aoStrength,
+      skyDetail,
     );
     gl.uniform4f(
       gl.getUniformLocation(this.voxelProg, 'uBeaconPos'),
-      frame.beaconPos[0], frame.beaconPos[1], frame.beaconPos[2], 1.0,
+      frame.beaconPos[0], frame.beaconPos[1], frame.beaconPos[2], frame.settings.surfaceDetail,
     );
+    gl.uniform1i(
+      gl.getUniformLocation(this.voxelProg, 'uDebugMode'),
+      DEBUG_RENDER_MODE_INDEX[frame.settings.debugRenderMode] ?? 0,
+    );
+    gl.uniform1f(gl.getUniformLocation(this.voxelProg, 'uViewDist'), viewDist);
+    gl.uniform2f(gl.getUniformLocation(this.voxelProg, 'uWorldOrigin'), frame.worldOriginM[0], frame.worldOriginM[1]);
 
+    const nearCullR = viewDist + 8.0;
     for (const c of this.chunks) {
       if (c.vertexCount > 0) {
-        gl.bindVertexArray(c.vao);
-        gl.drawArrays(gl.TRIANGLES, 0, c.vertexCount);
+        const d3 = Math.hypot(
+          c.cx * 3.2 + 1.6 - frame.eyeX,
+          c.cy * 3.2 + 1.6 - frame.eyeY,
+          c.cz * 3.2 + 1.6 - frame.eyeZ,
+        );
+        if (d3 <= nearCullR) {
+          gl.bindVertexArray(c.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, c.vertexCount);
+        }
+      }
+    }
+    if (frame.settings.farHorizonEnabled && this.farBlocks.size > 0) {
+      const farCullR = viewDist + 64.0;
+      for (const fb of this.farBlocks.values()) {
+        if (fb.vertexCount > 0) {
+          const span = fb.tier >= 2 ? 64 : 32;
+          const d = Math.hypot(fb.bx * span + span * 0.5 - frame.eyeX, fb.bz * span + span * 0.5 - frame.eyeZ);
+          if (d <= farCullR) {
+            gl.bindVertexArray(fb.vao);
+            gl.drawArrays(gl.TRIANGLES, 0, fb.vertexCount);
+          }
+        }
       }
     }
 
-    // 3. Instanced Physics Debris
+    // 3. Instanced Physics Debris & Zero-Texture Particles
     const debrisCount = Math.min(512, frame.debrisCount);
-    if (debrisCount > 0) {
+    const particlesCount = Math.min(1024, frame.particlesCount);
+    const totalInstances = debrisCount + particlesCount;
+    if (totalInstances > 0) {
       gl.useProgram(this.debrisProg);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.debrisProg, 'uViewProj'), false, this.vpMat);
       gl.uniform4f(gl.getUniformLocation(this.debrisProg, 'uSunDir'), frame.sunDir[0], frame.sunDir[1], frame.sunDir[2], 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.debrisInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.debrisData.subarray(0, debrisCount * 16));
+      if (debrisCount > 0) {
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.debrisData.subarray(0, debrisCount * 16));
+      }
+      if (particlesCount > 0) {
+        gl.bufferSubData(
+          gl.ARRAY_BUFFER,
+          debrisCount * 16 * 4,
+          frame.particlesData.subarray(0, particlesCount * 16),
+        );
+      }
       gl.bindVertexArray(this.debrisVao);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, debrisCount);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, totalInstances);
     }
 
-    // 4. Overlay Lines (Voxel Highlight + Acoustic Beacon + Traced Audio Rays)
-    const lineVerts = buildOverlayLines(
-      this.lineScratch,
-      frame.targetVoxel,
-      frame.beaconPos,
-      frame.audioVisSegments,
-      frame.showAudioVis,
-    );
+    // 4. Overlay Lines (Voxel Highlight + Beacon + Audio Rays + Chunk/City/Physics Debug)
+    const lineVerts = buildOverlayLines(this.lineScratch, {
+      targetVoxel: frame.targetVoxel,
+      beaconPos: frame.beaconPos,
+      audioVisSegments: frame.audioVisSegments,
+      showAudioVis: frame.showAudioVis,
+      showChunkBounds: frame.showChunkBounds,
+      showCityBlocks: frame.showCityBlocks,
+      showPhysicsBoxes: frame.showPhysicsBoxes,
+      originCx: frame.originCx,
+      originCz: frame.originCz,
+      chunkLods: frame.chunkLods,
+      debrisData: frame.debrisData,
+      debrisCount,
+    });
     if (lineVerts > 0) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -540,6 +679,11 @@ export class WebGlStrataRenderer implements StrataRenderer {
       gl.deleteVertexArray(c.vao);
       gl.deleteBuffer(c.vbo);
     }
+    for (const fb of this.farBlocks.values()) {
+      gl.deleteVertexArray(fb.vao);
+      gl.deleteBuffer(fb.vbo);
+    }
+    this.farBlocks.clear();
     gl.deleteVertexArray(this.debrisVao);
     gl.deleteBuffer(this.debrisCubeVbo);
     gl.deleteBuffer(this.debrisInstVbo);

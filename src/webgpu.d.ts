@@ -7,7 +7,16 @@ interface GPU {
   getPreferredCanvasFormat(): GPUTextureFormat;
 }
 
+interface GPUAdapterInfo {
+  readonly vendor?: string;
+  readonly architecture?: string;
+  readonly device?: string;
+  readonly description?: string;
+}
+
 interface GPUAdapter {
+  readonly info?: GPUAdapterInfo;
+  readonly isFallbackAdapter?: boolean;
   requestDevice(): Promise<GPUDevice>;
 }
 

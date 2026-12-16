@@ -1,8 +1,37 @@
 // Multithreaded Web Worker Pool backed by SharedArrayBuffer (with seamless fallback when non-isolated)
 
+import type { LodLevel } from './settings';
+
+export interface ChunkMeshJob {
+  cx: number;
+  cy?: number;
+  cz: number;
+  slot: number;
+  lod: LodLevel;
+}
+
 export interface ChunkMeshResult {
   cx: number;
+  cy?: number;
   cz: number;
+  slot: number;
+  lod: LodLevel;
+  vertexCount: number;
+  data: Float32Array;
+}
+
+export interface FarBlockMeshJob {
+  key: string;
+  bx: number;
+  bz: number;
+  tier: 0 | 1 | 2;
+}
+
+export interface FarBlockMeshResult {
+  key: string;
+  bx: number;
+  bz: number;
+  tier: 0 | 1 | 2;
   vertexCount: number;
   data: Float32Array;
 }
@@ -17,6 +46,8 @@ export class VoxelWorkerPool {
   private wasmBytes: ArrayBuffer;
   private worldLen: number;
   private seed: number;
+  private originCx = -3;
+  private originCz = -3;
   public readonly usingSharedArrayBuffer: boolean;
   private sharedWorldBuffer: SharedArrayBuffer | null = null;
   private sharedWorldView: Uint8Array | null = null;
@@ -25,6 +56,7 @@ export class VoxelWorkerPool {
 
   private nextJobId = 1;
   private pendingMesh = new Map<number, (res: ChunkMeshResult[]) => void>();
+  private pendingFar = new Map<number, (res: FarBlockMeshResult[]) => void>();
   private pendingAudio = new Map<number, (res: AudioTraceResult) => void>();
   private rrCursor = 0;
 
@@ -49,10 +81,18 @@ export class VoxelWorkerPool {
     return this.workers.length;
   }
 
-  public async setThreadCount(count: number, currentVoxels: Uint8Array, seed: number): Promise<void> {
+  public async setThreadCount(
+    count: number,
+    currentVoxels: Uint8Array,
+    seed: number,
+    originCx = -3,
+    originCz = -3,
+  ): Promise<void> {
     const target = Math.max(1, Math.min(8, Math.floor(count)));
     this.seed = seed;
-    this.syncWorld(currentVoxels, seed);
+    this.originCx = originCx;
+    this.originCz = originCz;
+    this.syncWorld(currentVoxels, seed, originCx, originCz);
 
     if (this.workers.length === target) {
       return;
@@ -83,6 +123,12 @@ export class VoxelWorkerPool {
               this.pendingMesh.delete(data.jobId);
               cb(data.results);
             }
+          } else if (data.type === 'far_result') {
+            const cb = this.pendingFar.get(data.jobId);
+            if (cb) {
+              this.pendingFar.delete(data.jobId);
+              cb(data.results);
+            }
           } else if (data.type === 'audio_result') {
             const cb = this.pendingAudio.get(data.jobId);
             if (cb) {
@@ -100,11 +146,16 @@ export class VoxelWorkerPool {
         sharedWorldBuffer: this.sharedWorldBuffer,
         controlBuffer: this.controlBuffer,
         seed: this.seed,
+        originCx: this.originCx,
+        originCz: this.originCz,
       });
 
       if (!this.usingSharedArrayBuffer) {
         const snap = new Uint8Array(currentVoxels);
-        worker.postMessage({ type: 'sync_snapshot', voxels: snap, seed: this.seed }, [snap.buffer]);
+        worker.postMessage(
+          { type: 'sync_snapshot', voxels: snap, seed: this.seed, originCx: this.originCx, originCz: this.originCz },
+          [snap.buffer],
+        );
       }
 
       this.workers.push(worker);
@@ -114,33 +165,38 @@ export class VoxelWorkerPool {
     await Promise.all(readyPromises);
   }
 
-  public syncWorld(voxels: Uint8Array, seed: number): void {
+  public syncWorld(voxels: Uint8Array, seed: number, originCx = this.originCx, originCz = this.originCz): void {
     this.seed = seed;
+    this.originCx = originCx;
+    this.originCz = originCz;
     if (this.usingSharedArrayBuffer && this.sharedWorldView && this.controlAtomics) {
       this.sharedWorldView.set(voxels.subarray(0, this.worldLen));
+      Atomics.store(this.controlAtomics, 1, originCx);
+      Atomics.store(this.controlAtomics, 2, originCz);
       Atomics.add(this.controlAtomics, 0, 1);
     } else {
       for (const w of this.workers) {
         const snap = new Uint8Array(voxels);
-        w.postMessage({ type: 'sync_snapshot', voxels: snap, seed }, [snap.buffer]);
+        w.postMessage({ type: 'sync_snapshot', voxels: snap, seed, originCx, originCz }, [snap.buffer]);
       }
     }
   }
 
   public async meshChunksParallel(
-    chunks: Array<{ cx: number; cz: number }>,
+    chunks: ChunkMeshJob[],
     sunX: number,
     sunY: number,
     sunZ: number,
     bakeRtShadows: boolean,
     shadowMaxDist: number,
+    terrainSmooth = 1.0,
   ): Promise<ChunkMeshResult[]> {
     if (chunks.length === 0 || this.workers.length === 0) {
       return [];
     }
 
     const n = Math.min(this.workers.length, chunks.length);
-    const buckets: Array<Array<{ cx: number; cz: number }>> = Array.from({ length: n }, () => []);
+    const buckets: ChunkMeshJob[][] = Array.from({ length: n }, () => []);
     for (let i = 0; i < chunks.length; i++) {
       buckets[i % n].push(chunks[i]);
     }
@@ -159,11 +215,39 @@ export class VoxelWorkerPool {
           sunZ,
           bakeRtShadows,
           shadowMaxDist,
+          terrainSmooth,
           seed: this.seed,
         });
       });
     });
 
+    this.rrCursor = (this.rrCursor + n) % this.workers.length;
+    const nested = await Promise.all(promises);
+    return nested.flat();
+  }
+
+  public async meshFarBlocksParallel(blocks: FarBlockMeshJob[]): Promise<FarBlockMeshResult[]> {
+    if (blocks.length === 0 || this.workers.length === 0) {
+      return [];
+    }
+    const n = Math.min(this.workers.length, blocks.length);
+    const buckets: FarBlockMeshJob[][] = Array.from({ length: n }, () => []);
+    for (let i = 0; i < blocks.length; i++) {
+      buckets[i % n].push(blocks[i]);
+    }
+    const promises = buckets.map((bucket, idx) => {
+      const worker = this.workers[(this.rrCursor + idx) % this.workers.length];
+      const jobId = this.nextJobId++;
+      return new Promise<FarBlockMeshResult[]>((resolve) => {
+        this.pendingFar.set(jobId, resolve);
+        worker.postMessage({
+          type: 'mesh_far_blocks',
+          jobId,
+          blocks: bucket,
+          seed: this.seed,
+        });
+      });
+    });
     this.rrCursor = (this.rrCursor + n) % this.workers.length;
     const nested = await Promise.all(promises);
     return nested.flat();
@@ -198,6 +282,7 @@ export class VoxelWorkerPool {
     }
     this.workers = [];
     this.pendingMesh.clear();
+    this.pendingFar.clear();
     this.pendingAudio.clear();
   }
 }

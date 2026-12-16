@@ -4,12 +4,26 @@
 import { RayTracedAudioEngine, type AcousticMetricsSnapshot } from './acousticAudio';
 import { VOXEL_MATERIALS, type ToolId } from './materials';
 import { cameraForwardFromYawPitch } from './math';
+import type { MusicStatusSnapshot } from './proceduralMusic';
+import {
+  applyDynamicLevelsToSettings,
+  computeChunkLodForDistance,
+  DynamicQualityGovernor,
+} from './qualityGovernor';
 import type { RendererBackend, StrataRenderer } from './rendererTypes';
-import { computeSunDirection, type EngineSettings } from './settings';
+import {
+  computeSunDirection,
+  detectHardwareStartingPreset,
+  initialBudgetForPreset,
+  QUALITY_PRESETS,
+  type DynamicQualityState,
+  type EngineSettings,
+  type QualityPresetId,
+} from './settings';
 import { loadStrataWasm, type StrataWasmExports } from './wasmBridge';
 import { WebGlStrataRenderer } from './webglRenderer';
 import { WebGpuStrataRenderer } from './webgpuRenderer';
-import { VoxelWorkerPool } from './workerPool';
+import { VoxelWorkerPool, type ChunkMeshJob, type FarBlockMeshJob } from './workerPool';
 
 export type GameMode = 'title' | 'playing' | 'paused';
 
@@ -17,16 +31,28 @@ export interface HudSnapshot {
   ready: boolean;
   error: string | null;
   backend: RendererBackend;
+  gpuLabel: string;
+  detectedPreset: Exclude<QualityPresetId, 'custom'>;
   usingSharedArrayBuffer: boolean;
   activeThreads: number;
   fps: number;
   seed: number;
   voxelsEdited: number;
   activeDebris: number;
+  activeParticles: number;
+  totalVertices: number;
+  lodCounts: [number, number, number, number, number, number];
+  playerPos: [number, number, number];
+  originCx: number;
+  originCz: number;
   flyMode: boolean;
   pointerLocked: boolean;
   targetHit: boolean;
   acoustic: AcousticMetricsSnapshot;
+  audioOutput: { contextState: string; rmsLevel: number };
+  music: MusicStatusSnapshot;
+  dynamicQuality: DynamicQualityState;
+  effectiveSettings: EngineSettings;
 }
 
 export class StrataGameController {
@@ -39,6 +65,17 @@ export class StrataGameController {
 
   private mode: GameMode = 'title';
   private settings: EngineSettings;
+  private effectiveSettings: EngineSettings;
+  private governor = new DynamicQualityGovernor();
+  private dynamicState: DynamicQualityState;
+  private lastAppliedResScale = 1.0;
+  private lastResResizeAt = 0;
+  private lastAppliedDebrisCap = -1;
+  private lastAppliedParticleBudget = -1;
+  private lastMeshedTerrainSmooth = -1;
+  private detectedPreset: Exclude<QualityPresetId, 'custom'> = 'low';
+  private userModifiedSettings = false;
+
   private tool: ToolId = 'blaster';
   private buildMatId = 3; // Limestone
   private seed = 1042;
@@ -74,8 +111,17 @@ export class StrataGameController {
   private lastAudioTraceAt = 0;
   private audioVisSegments: Float32Array | null = null;
 
-  // Chunk meshing queue
+  // 3D Octree Leaf Brick LOD tracking (8x9x8 = 576 toroidal 3.2m³ bricks + far horizon clipmap)
+  private originCx = -4;
+  private originCz = -4;
   private dirtyChunks = new Set<number>();
+  private chunkLods = new Uint8Array(576);
+  private chunkVertexCounts = new Int32Array(576);
+  private farBlockVerts = new Map<string, number>();
+  private farMeshInFlight = false;
+  private lastFarEvalAt = 0;
+  private lastLodEvalAt = 0;
+  private lastMusicEnvAt = 0;
   private meshInFlight = false;
   private sunDirtyForCpuBake = false;
   private lastBakedSunKey = '';
@@ -94,9 +140,11 @@ export class StrataGameController {
 
   // Cached player state from Rust
   private eyePos: [number, number, number] = [48.5, 16.5, 21.5];
+  private playerSpeed = 0;
   private beaconPos: [number, number, number] = [66.5, 20.0, 46.5];
   private voxelsEdited = 0;
   private activeDebris = 0;
+  private activeParticles = 0;
   private targetVoxel: [number, number, number] | null = null;
   private placeVoxel: [number, number, number] | null = null;
 
@@ -114,6 +162,12 @@ export class StrataGameController {
   ) {
     this.container = container;
     this.settings = initialSettings;
+    this.dynamicState = this.governor.getState(initialSettings);
+    this.effectiveSettings =
+      initialSettings.qualityMode === 'auto_fps'
+        ? applyDynamicLevelsToSettings(initialSettings, this.dynamicState.levels)
+        : initialSettings;
+    this.lastAppliedResScale = this.effectiveSettings.resolutionScale;
     this.onHudUpdate = callbacks.onHudUpdate;
     this.onToolChange = callbacks.onToolChange;
     this.onMaterialChange = callbacks.onMaterialChange;
@@ -135,8 +189,16 @@ export class StrataGameController {
       if (this.disposed) return;
       this.wasm = wasm;
       wasm.init_world(this.seed);
-      wasm.set_debris_cap(this.settings.debrisCap);
+      this.originCx = wasm.get_origin_cx();
+      this.originCz = wasm.get_origin_cz();
+      wasm.set_debris_cap(this.effectiveSettings.debrisCap);
+      wasm.set_particle_budget(this.effectiveSettings.particleBudget);
+      this.lastAppliedDebrisCap = this.effectiveSettings.debrisCap;
+      this.lastAppliedParticleBudget = this.effectiveSettings.particleBudget;
       this.syncBeaconFromWasm();
+      this.stepRustOnce();
+      this.yaw = Math.atan2(this.beaconPos[0] - this.eyePos[0], this.beaconPos[2] - this.eyePos[2]);
+      this.pitch = -0.05;
 
       // 2. Initialize WebGPU (primary) or zero-texture WebGL2 fallback
       let renderer: StrataRenderer | null = await WebGpuStrataRenderer.tryCreate(this.canvas);
@@ -149,45 +211,96 @@ export class StrataGameController {
       }
       this.renderer = renderer;
 
+      // 2b. Detect hardware baseline for starting governor budget & manual fallback preset
+      const deviceMemoryGb = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+      this.detectedPreset = detectHardwareStartingPreset({
+        gpuLabel: renderer.gpuLabel,
+        isSoftware: renderer.isSoftware,
+        hardwareConcurrency: navigator.hardwareConcurrency,
+        deviceMemoryGb,
+      });
+      if (!this.userModifiedSettings) {
+        this.settings = {
+          ...this.settings,
+          ...QUALITY_PRESETS[this.detectedPreset],
+          preset: this.detectedPreset,
+        };
+        const startBudget = initialBudgetForPreset(this.detectedPreset);
+        this.governor.reset(startBudget);
+        this.dynamicState = this.governor.getState(this.settings);
+        this.effectiveSettings =
+          this.settings.qualityMode === 'auto_fps'
+            ? applyDynamicLevelsToSettings(this.settings, this.dynamicState.levels)
+            : this.settings;
+        wasm.set_debris_cap(this.effectiveSettings.debrisCap);
+        wasm.set_particle_budget(this.effectiveSettings.particleBudget);
+        this.lastAppliedDebrisCap = this.effectiveSettings.debrisCap;
+        this.lastAppliedParticleBudget = this.effectiveSettings.particleBudget;
+      }
+
       // 3. Spin up SharedArrayBuffer-backed Multithreaded Web Worker Pool
       const worldLen = wasm.get_world_len();
       const pool = new VoxelWorkerPool(wasmBytes, worldLen, this.seed);
       this.pool = pool;
       const voxels = this.getWorldVoxelView();
-      await pool.setThreadCount(this.settings.workerThreads, voxels, this.seed);
+      await pool.setThreadCount(this.settings.workerThreads, voxels, this.seed, this.originCx, this.originCz);
       if (this.disposed) return;
 
-      // 4. Upload voxel grid to WebGPU storage buffer & mesh all 36 chunks in parallel across workers!
+      // 4. Upload 10cm voxel grid to WebGPU storage buffer & mesh all 576 3D octree bricks (8x9x8) in parallel!
       renderer.uploadVoxelGrid(voxels);
-      const allChunks: Array<{ cx: number; cz: number }> = [];
-      for (let cz = 0; cz < 6; cz++) {
-        for (let cx = 0; cx < 6; cx++) {
-          allChunks.push({ cx, cz });
+      const allChunks: ChunkMeshJob[] = [];
+      for (let cy = 0; cy < 9; cy++) {
+        for (let dz = 0; dz < 8; dz++) {
+          for (let dx = 0; dx < 8; dx++) {
+            const cx = this.originCx + dx;
+            const cz = this.originCz + dz;
+            const slot = this.toroidalBrickSlot(cx, cy, cz);
+            const dist3d = this.dist3dToBrick(cx, cy, cz, this.eyePos[0], this.eyePos[1], this.eyePos[2]);
+            const lod = computeChunkLodForDistance(
+              dist3d,
+              this.effectiveSettings.lodQuality,
+              this.effectiveSettings.minLod,
+              this.effectiveSettings.maxLod,
+              this.effectiveSettings.lodCurve,
+            );
+            this.chunkLods[slot] = lod;
+            allChunks.push({ cx, cy, cz, slot, lod });
+          }
         }
       }
       const sun = computeSunDirection(this.settings.sunElevation, this.settings.sunAzimuth);
-      this.lastBakedSunKey = `${Math.round(this.settings.sunElevation)}_${Math.round(this.settings.sunAzimuth)}_${this.settings.rtShadowSamples > 0 ? 1 : 0}`;
+      this.lastBakedSunKey = `${Math.round(this.settings.sunElevation)}_${Math.round(this.settings.sunAzimuth)}_${this.effectiveSettings.rtShadowSamples > 0.05 ? 1 : 0}`;
+      this.lastMeshedTerrainSmooth = this.effectiveSettings.terrainSmooth;
       const meshes = await pool.meshChunksParallel(
         allChunks,
         sun[0], sun[1], sun[2],
-        renderer.needsCpuShadowBake && this.settings.rtShadowSamples > 0,
-        this.settings.rtShadowDistance,
+        renderer.needsCpuShadowBake && this.effectiveSettings.rtShadowSamples > 0.05,
+        this.effectiveSettings.rtShadowDistance,
+        this.lastMeshedTerrainSmooth,
       );
       if (this.disposed) return;
+      for (const m of meshes) {
+        if (m.slot >= 0 && m.slot < 576) {
+          this.chunkVertexCounts[m.slot] = m.vertexCount;
+          this.chunkLods[m.slot] = m.lod;
+        }
+      }
       renderer.uploadChunkMeshes(meshes);
 
       // 5. Initial resize & listeners
       const rect = this.container.getBoundingClientRect();
       this.cssW = Math.max(320, rect.width || window.innerWidth);
       this.cssH = Math.max(240, rect.height || window.innerHeight);
-      renderer.resize(this.cssW, this.cssH, this.settings.resolutionScale);
+      this.lastAppliedResScale = this.effectiveSettings.resolutionScale;
+      renderer.resize(this.cssW, this.cssH, this.lastAppliedResScale);
 
       this.attachEvents();
       this.stepRustOnce();
       this.pushHudSnapshot(true);
 
-      // Kick off first async acoustic ray trace
+      // Kick off first async acoustic ray trace & far-horizon streaming
       void this.triggerAudioTrace();
+      this.updateFarHorizonBlocks(this.eyePos[0], this.eyePos[1], this.eyePos[2], true);
 
       // Start render/sim loop
       this.lastStepTime = performance.now();
@@ -199,18 +312,58 @@ export class StrataGameController {
         ready: false,
         error: msg,
         backend: 'WebGL2 (Vertex-RT Fallback)',
+        gpuLabel: 'Unavailable',
+        detectedPreset: 'low',
         usingSharedArrayBuffer: false,
         activeThreads: 0,
         fps: 0,
         seed: this.seed,
         voxelsEdited: 0,
         activeDebris: 0,
+        activeParticles: 0,
+        totalVertices: 0,
+        lodCounts: [0, 0, 0, 0, 0, 64],
+        playerPos: [0, 10, 0],
+        originCx: -4,
+        originCz: -4,
         flyMode: false,
         pointerLocked: false,
         targetHit: false,
         acoustic: this.audio.metrics,
+        audioOutput: { contextState: 'uninitialized', rmsLevel: 0 },
+        music: this.audio.music.status,
+        dynamicQuality: this.dynamicState,
+        effectiveSettings: this.effectiveSettings,
       });
     }
+  }
+
+  private toroidalBrickSlot(cx: number, cy: number, cz: number): number {
+    const sx = ((cx % 8) + 8) % 8;
+    const sz = ((cz % 8) + 8) % 8;
+    return sx + sz * 8 + cy * 64;
+  }
+
+  private slotToGlobalBrick(slot: number): [number, number, number] {
+    const cy = Math.floor(slot / 64);
+    const col = slot % 64;
+    const sx = col % 8;
+    const sz = Math.floor(col / 8);
+    const ox = ((this.originCx % 8) + 8) % 8;
+    const oz = ((this.originCz % 8) + 8) % 8;
+    const dx = (sx - ox + 8) % 8;
+    const dz = (sz - oz + 8) % 8;
+    return [this.originCx + dx, cy, this.originCz + dz];
+  }
+
+  private dist3dToBrick(cx: number, cy: number, cz: number, camX: number, camY: number, camZ: number): number {
+    const x0 = cx * 3.2;
+    const y0 = cy * 3.2;
+    const z0 = cz * 3.2;
+    const dx = camX < x0 ? x0 - camX : camX > x0 + 3.2 ? camX - (x0 + 3.2) : 0;
+    const dy = camY < y0 ? y0 - camY : camY > y0 + 3.2 ? camY - (y0 + 3.2) : 0;
+    const dz = camZ < z0 ? z0 - camZ : camZ > z0 + 3.2 ? camZ - (z0 + 3.2) : 0;
+    return Math.hypot(dx, dy, dz);
   }
 
   private getWorldVoxelView(): Uint8Array {
@@ -233,12 +386,14 @@ export class StrataGameController {
     this.isDraggingLook = false;
 
     if (next === 'playing') {
-      this.audio.unlock(this.settings);
+      this.audio.unlock(this.effectiveSettings);
+      this.audio.setPlaying(true, this.effectiveSettings);
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
       this.canvas.focus();
     } else {
+      this.audio.setPlaying(false, this.effectiveSettings);
       if (document.pointerLockElement === this.canvas) {
         document.exitPointerLock?.();
       }
@@ -261,43 +416,127 @@ export class StrataGameController {
   }
 
   public triggerAcousticPing(): void {
-    this.audio.unlock(this.settings);
-    this.audio.playBeaconChime(this.settings, true);
+    this.audio.unlock(this.effectiveSettings);
+    this.audio.playBeaconChime(this.effectiveSettings, true);
+    this.audio.notifyMusicEvent('ping', 1.0);
     void this.triggerAudioTrace();
   }
 
   public applySettings(next: EngineSettings): void {
     const prev = this.settings;
+    this.userModifiedSettings = true;
     this.settings = next;
-    this.audio.applySettings(next);
-    this.wasm?.set_debris_cap(next.debrisCap);
 
-    if (this.renderer && Math.abs(prev.resolutionScale - next.resolutionScale) > 0.01) {
-      this.renderer.resize(this.cssW, this.cssH, next.resolutionScale);
+    if (next.qualityMode === 'manual') {
+      this.effectiveSettings = next;
+      this.dynamicState = this.governor.getState(next);
+    } else {
+      // Immediately reflect non-governed settings (volumes, sun, fov, priorities, audioPreset, etc.)
+      const stepped = this.governor.step(this.dynamicState.smoothedFrameMs || 16.67, next);
+      this.effectiveSettings = stepped.effective;
+      this.dynamicState = stepped.state;
     }
 
+    this.audio.applySettings(this.effectiveSettings);
+    this.syncDynamicBudgets(true);
+
     if (this.pool && prev.workerThreads !== next.workerThreads && this.wasm) {
-      void this.pool.setThreadCount(next.workerThreads, this.getWorldVoxelView(), this.seed).then(() => {
-        this.pushHudSnapshot(true);
-      });
+      void this.pool
+        .setThreadCount(next.workerThreads, this.getWorldVoxelView(), this.seed, this.originCx, this.originCz)
+        .then(() => {
+          this.pushHudSnapshot(true);
+        });
+    }
+
+    // Re-evaluate Vertex LOD, LOD curve/bounds, Surface Nets smoothing & Far-Horizon View Distance immediately when changed
+    if (
+      prev.qualityMode !== next.qualityMode ||
+      Math.abs(prev.lodQuality - next.lodQuality) > 0.01 ||
+      prev.minLod !== next.minLod ||
+      prev.maxLod !== next.maxLod ||
+      prev.lodCurve !== next.lodCurve ||
+      prev.farHorizonEnabled !== next.farHorizonEnabled ||
+      Math.abs(prev.terrainSmooth - next.terrainSmooth) > 0.02 ||
+      Math.abs(prev.viewDistance - next.viewDistance) > 2 ||
+      prev.priorities.geometry !== next.priorities.geometry
+    ) {
+      this.evaluateChunkLods(this.eyePos[0], this.eyePos[1], this.eyePos[2], true);
+      this.updateFarHorizonBlocks(this.eyePos[0], this.eyePos[1], this.eyePos[2], true);
     }
 
     // If on WebGL2 fallback and sun angle or shadow toggle changed, re-bake DDA shadows across workers
     if (this.renderer?.needsCpuShadowBake) {
-      const sunKey = `${Math.round(next.sunElevation)}_${Math.round(next.sunAzimuth)}_${next.rtShadowSamples > 0 ? 1 : 0}`;
+      const sunKey = `${Math.round(next.sunElevation)}_${Math.round(next.sunAzimuth)}_${this.effectiveSettings.rtShadowSamples > 0.05 ? 1 : 0}`;
       if (sunKey !== this.lastBakedSunKey) {
         this.lastBakedSunKey = sunKey;
         this.sunDirtyForCpuBake = true;
       }
     }
 
-    // Re-trace acoustics immediately if audio ray budget changed
+    // Re-trace acoustics immediately if audio ray budget or priority changed
     if (
       prev.audioRayCount !== next.audioRayCount ||
       prev.audioMaxBounces !== next.audioMaxBounces ||
-      prev.visualizeAudioRays !== next.visualizeAudioRays
+      prev.audioPreset !== next.audioPreset ||
+      prev.visualizeAudioRays !== next.visualizeAudioRays ||
+      prev.priorities.audio !== next.priorities.audio
     ) {
       void this.triggerAudioTrace();
+    }
+    this.pushHudSnapshot(true);
+  }
+
+  private syncDynamicBudgets(forceResize: boolean): void {
+    const eff = this.effectiveSettings;
+    if (this.wasm) {
+      if (eff.debrisCap !== this.lastAppliedDebrisCap) {
+        this.wasm.set_debris_cap(eff.debrisCap);
+        this.lastAppliedDebrisCap = eff.debrisCap;
+      }
+      if (eff.particleBudget !== this.lastAppliedParticleBudget) {
+        this.wasm.set_particle_budget(eff.particleBudget);
+        this.lastAppliedParticleBudget = eff.particleBudget;
+      }
+    }
+    if (this.renderer) {
+      const now = performance.now();
+      const diff = Math.abs(eff.resolutionScale - this.lastAppliedResScale);
+      if (
+        (forceResize && diff > 0.005) ||
+        (diff >= 0.04 && now - this.lastResResizeAt >= 480)
+      ) {
+        this.lastAppliedResScale = eff.resolutionScale;
+        this.lastResResizeAt = now;
+        this.renderer.resize(this.cssW, this.cssH, eff.resolutionScale);
+        this.governor.notifyTransientWork(2);
+      }
+    }
+  }
+
+  private evaluateChunkLods(camX: number, camY: number, camZ: number, force = false): void {
+    const now = performance.now();
+    if (!force && now - this.lastLodEvalAt < 220) return;
+    this.lastLodEvalAt = now;
+
+    const eff = this.effectiveSettings;
+    const smoothChanged = Math.abs(eff.terrainSmooth - this.lastMeshedTerrainSmooth) >= (force ? 0.02 : 0.12);
+    if (smoothChanged) {
+      this.lastMeshedTerrainSmooth = eff.terrainSmooth;
+    }
+    for (let cy = 0; cy < 9; cy++) {
+      for (let dz = 0; dz < 8; dz++) {
+        for (let dx = 0; dx < 8; dx++) {
+          const cx = this.originCx + dx;
+          const cz = this.originCz + dz;
+          const slot = this.toroidalBrickSlot(cx, cy, cz);
+          const dist3d = this.dist3dToBrick(cx, cy, cz, camX, camY, camZ);
+          const desired = computeChunkLodForDistance(dist3d, eff.lodQuality, eff.minLod, eff.maxLod, eff.lodCurve);
+          if (this.chunkLods[slot] !== desired || smoothChanged) {
+            this.chunkLods[slot] = desired;
+            this.dirtyChunks.add(slot);
+          }
+        }
+      }
     }
   }
 
@@ -305,22 +544,31 @@ export class StrataGameController {
     if (!this.wasm || !this.pool || !this.renderer) return;
     this.seed = newSeed ?? Math.floor(100 + Math.random() * 89999);
     this.wasm.init_world(this.seed);
-    this.wasm.set_debris_cap(this.settings.debrisCap);
+    this.originCx = this.wasm.get_origin_cx();
+    this.originCz = this.wasm.get_origin_cz();
+    this.wasm.set_debris_cap(this.effectiveSettings.debrisCap);
+    this.wasm.set_particle_budget(this.effectiveSettings.particleBudget);
     this.wasm.set_fly_mode(this.flyMode ? 1 : 0);
-    this.yaw = 0.0;
-    this.pitch = -0.05;
     this.voxelsEdited = 0;
     this.syncBeaconFromWasm();
+    this.stepRustOnce();
+    this.yaw = Math.atan2(this.beaconPos[0] - this.eyePos[0], this.beaconPos[2] - this.eyePos[2]);
+    this.pitch = -0.05;
 
     const voxels = this.getWorldVoxelView();
     this.renderer.uploadVoxelGrid(voxels);
-    this.pool.syncWorld(voxels, this.seed);
+    this.pool.syncWorld(voxels, this.seed, this.originCx, this.originCz);
 
-    for (let i = 0; i < 36; i++) {
+    this.farBlockVerts.clear();
+    this.renderer.uploadFarBlockMeshes([], new Set());
+
+    this.evaluateChunkLods(this.eyePos[0], this.eyePos[1], this.eyePos[2], true);
+    for (let i = 0; i < 576; i++) {
       this.dirtyChunks.add(i);
     }
     this.stepRustOnce();
     void this.flushDirtyChunks();
+    this.updateFarHorizonBlocks(this.eyePos[0], this.eyePos[1], this.eyePos[2], true);
     void this.triggerAudioTrace();
     this.pushHudSnapshot(true);
   }
@@ -331,7 +579,7 @@ export class StrataGameController {
       if (!entry || !this.renderer) return;
       this.cssW = Math.max(320, entry.contentRect.width);
       this.cssH = Math.max(240, entry.contentRect.height);
-      this.renderer.resize(this.cssW, this.cssH, this.settings.resolutionScale);
+      this.renderer.resize(this.cssW, this.cssH, this.lastAppliedResScale);
     });
     this.resizeObserver.observe(this.container);
 
@@ -504,7 +752,7 @@ export class StrataGameController {
 
   public performPrimaryAction(): void {
     if (!this.wasm || !this.renderer || !this.pool) return;
-    this.audio.unlock(this.settings);
+    this.audio.unlock(this.effectiveSettings);
     const dir = cameraForwardFromYawPitch(this.yaw, this.pitch);
 
     if (this.tool === 'boulder') {
@@ -516,7 +764,8 @@ export class StrataGameController {
         24.0,
       );
       this.trauma = Math.min(1.0, this.trauma + 0.18);
-      this.audio.playPlace(this.settings);
+      this.audio.playPlace(this.effectiveSettings);
+      this.audio.notifyMusicEvent('boulder', 1.0);
       return;
     }
 
@@ -545,15 +794,22 @@ export class StrataGameController {
       const changed = this.wasm.edit_voxel(hx, hy, hz, 0);
       if (changed) {
         this.trauma = Math.min(1.0, this.trauma + 0.12);
-        this.audio.playChisel(3, this.settings);
+        this.audio.playChisel(3, this.effectiveSettings);
+        this.audio.notifyMusicEvent('chisel', 0.8);
         this.afterVoxelMutated();
       }
     } else if (this.tool === 'blaster') {
-      const destroyed = this.wasm.detonate_at(hx + 0.5, hy + 0.5, hz + 0.5, 3.2);
+      const destroyed = this.wasm.detonate_at(
+        (hx + 0.5) * 0.1,
+        (hy + 0.5) * 0.1,
+        (hz + 0.5) * 0.1,
+        1.4,
+      );
       if (destroyed > 0) {
         this.trauma = Math.min(1.0, this.trauma + 0.55);
         this.hitstopTimer = 0.042; // Crisp 42ms impact hitstop
-        this.audio.playExplosion(1.0, this.settings);
+        this.audio.playExplosion(1.0, this.effectiveSettings);
+        this.audio.notifyMusicEvent('explosion', Math.min(1.4, 0.7 + destroyed / 2000));
         this.afterVoxelMutated();
       }
     } else if (this.tool === 'build') {
@@ -562,13 +818,14 @@ export class StrataGameController {
       const pz = hz + nz;
       const changed = this.wasm.edit_voxel(px, py, pz, this.buildMatId);
       if (changed) {
-        this.audio.playPlace(this.settings);
+        this.audio.playPlace(this.effectiveSettings);
+        this.audio.notifyMusicEvent('build', 0.9);
         this.afterVoxelMutated();
       }
     } else if (this.tool === 'ping') {
-      const bx = hx + nx + 0.5;
-      const by = hy + ny + 0.5;
-      const bz = hz + nz + 0.5;
+      const bx = (hx + nx + 0.5) * 0.1;
+      const by = (hy + ny + 0.5) * 0.1;
+      const bz = (hz + nz + 0.5) * 0.1;
       this.wasm.set_beacon_pos(bx, by, bz);
       this.beaconPos = [bx, by, bz];
       this.triggerAcousticPing();
@@ -580,7 +837,8 @@ export class StrataGameController {
     const [px, py, pz] = this.placeVoxel;
     const changed = this.wasm.edit_voxel(px, py, pz, this.buildMatId);
     if (changed) {
-      this.audio.playPlace(this.settings);
+      this.audio.playPlace(this.effectiveSettings);
+      this.audio.notifyMusicEvent('build', 0.8);
       this.afterVoxelMutated();
     }
   }
@@ -590,7 +848,7 @@ export class StrataGameController {
     this.collectDirtyChunksFromWasm();
     const voxels = this.getWorldVoxelView();
     this.renderer.uploadVoxelGrid(voxels);
-    this.pool.syncWorld(voxels, this.seed);
+    this.pool.syncWorld(voxels, this.seed, this.originCx, this.originCz);
     void this.flushDirtyChunks();
     void this.triggerAudioTrace();
   }
@@ -602,10 +860,15 @@ export class StrataGameController {
     if (lo === 0 && hi === 0) return;
 
     for (let i = 0; i < 32; i++) {
-      if ((lo & (1 << i)) !== 0) this.dirtyChunks.add(i);
+      if ((lo & (1 << i)) !== 0) {
+        for (let cy = 0; cy < 9; cy++) this.dirtyChunks.add(i + cy * 64);
+      }
     }
-    for (let i = 0; i < 4; i++) {
-      if ((hi & (1 << i)) !== 0) this.dirtyChunks.add(32 + i);
+    for (let i = 0; i < 32; i++) {
+      if ((hi & (1 << i)) !== 0) {
+        const col = 32 + i;
+        for (let cy = 0; cy < 9; cy++) this.dirtyChunks.add(col + cy * 64);
+      }
     }
   }
 
@@ -613,26 +876,43 @@ export class StrataGameController {
     if (this.meshInFlight || !this.pool || !this.renderer) return;
     if (this.sunDirtyForCpuBake) {
       this.sunDirtyForCpuBake = false;
-      for (let i = 0; i < 36; i++) this.dirtyChunks.add(i);
+      for (let i = 0; i < 576; i++) this.dirtyChunks.add(i);
     }
     if (this.dirtyChunks.size === 0) return;
 
     this.meshInFlight = true;
-    const batch: Array<{ cx: number; cz: number }> = [];
-    for (const id of this.dirtyChunks) {
-      batch.push({ cx: id % 6, cz: Math.floor(id / 6) });
+    const batch: ChunkMeshJob[] = [];
+    for (const slot of this.dirtyChunks) {
+      const [cx, cy, cz] = this.slotToGlobalBrick(slot);
+      batch.push({
+        cx,
+        cy,
+        cz,
+        slot,
+        lod: Math.min(5, this.chunkLods[slot]) as 0 | 1 | 2 | 3 | 4 | 5,
+      });
     }
     this.dirtyChunks.clear();
 
     const sun = computeSunDirection(this.settings.sunElevation, this.settings.sunAzimuth);
+    this.lastMeshedTerrainSmooth = this.effectiveSettings.terrainSmooth;
     const meshes = await this.pool.meshChunksParallel(
       batch,
       sun[0], sun[1], sun[2],
-      this.renderer.needsCpuShadowBake && this.settings.rtShadowSamples > 0,
-      this.settings.rtShadowDistance,
+      this.renderer.needsCpuShadowBake && this.effectiveSettings.rtShadowSamples > 0.05,
+      this.effectiveSettings.rtShadowDistance,
+      this.lastMeshedTerrainSmooth,
     );
     if (!this.disposed && this.renderer) {
+      for (const m of meshes) {
+        if (m.slot >= 0 && m.slot < 576) {
+          this.chunkVertexCounts[m.slot] = m.vertexCount;
+        }
+      }
       this.renderer.uploadChunkMeshes(meshes);
+      if (meshes.length >= 4) {
+        this.governor.notifyTransientWork(2);
+      }
     }
     this.meshInFlight = false;
     if (this.dirtyChunks.size > 0 || this.sunDirtyForCpuBake) {
@@ -642,7 +922,8 @@ export class StrataGameController {
 
   private async triggerAudioTrace(): Promise<void> {
     if (this.audioTraceBusy || !this.pool || this.disposed) return;
-    if (this.settings.audioPreset === 'off') return;
+    const eff = this.effectiveSettings;
+    if (eff.audioPreset === 'off') return;
     this.audioTraceBusy = true;
     this.lastAudioTraceAt = performance.now();
 
@@ -651,11 +932,11 @@ export class StrataGameController {
         this.eyePos[0], this.eyePos[1], this.eyePos[2],
         this.yaw,
         this.beaconPos[0], this.beaconPos[1], this.beaconPos[2],
-        this.settings.audioRayCount,
-        this.settings.audioMaxBounces,
+        eff.audioRayCount,
+        eff.audioMaxBounces,
       );
       if (!this.disposed) {
-        this.audio.applyRayTracedMetrics(res.metrics, this.settings);
+        this.audio.applyRayTracedMetrics(res.metrics, this.effectiveSettings);
         this.audioVisSegments = res.visSegments;
       }
     } finally {
@@ -677,9 +958,16 @@ export class StrataGameController {
     if (this.disposed || !this.renderer || !this.wasm) return;
 
     const now = performance.now();
-    const rawDt = (now - this.lastStepTime) / 1000;
+    const rawFrameMs = now - this.lastStepTime;
+    const rawDt = rawFrameMs / 1000;
     this.lastStepTime = now;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+    // Step continuous FPS-target quality governor (active in auto_fps mode, pass-through in manual mode)
+    const gov = this.governor.step(rawFrameMs, this.settings);
+    this.effectiveSettings = gov.effective;
+    this.dynamicState = gov.state;
+    this.syncDynamicBudgets(false);
 
     // FPS tracking
     this.fpsFrames++;
@@ -710,18 +998,17 @@ export class StrataGameController {
     let targetZ = eyeZ + 1;
 
     if (this.mode === 'title') {
-      // Atmospheric orbital camera tour over the valley, arched bridge, villa, and stone watchtower
+      // Atmospheric orbital camera tour over the 10cm Downtown tower, avenues, cars & far city horizon
       const angle = this.simTime * 0.14 - 0.55;
-      const radius = 33.5;
-      const cx = 49.0;
-      const cz = 46.0;
+      const radius = 22.0;
+      const cx = this.beaconPos[0];
+      const cz = this.beaconPos[2];
       eyeX = cx + Math.sin(angle) * radius;
       eyeZ = cz - Math.cos(angle) * radius;
-      eyeY = 25.5 + Math.sin(this.simTime * 0.35) * 2.2;
-      // Offset look slightly left so tower & village sit heroically on the right 60% while sky fills left-third
-      targetX = 47.0 + Math.cos(angle) * 5.0;
-      targetY = 16.5;
-      targetZ = 47.0;
+      eyeY = 17.5 + Math.sin(this.simTime * 0.35) * 1.8;
+      targetX = cx + Math.cos(angle) * 3.0;
+      targetY = 12.0;
+      targetZ = cz;
     } else {
       const shake = this.trauma * this.trauma;
       const shakeYaw = (Math.sin(now * 0.061) * 0.032) * shake;
@@ -732,22 +1019,39 @@ export class StrataGameController {
       targetZ = eyeZ + fwd[2] * 10;
     }
 
-    const sunDir = computeSunDirection(this.settings.sunElevation, this.settings.sunAzimuth);
+    // Evaluate continuous 3D Octree Brick LOD & Far-Horizon blocks using true 3D distance from camera!
+    this.evaluateChunkLods(eyeX, eyeY, eyeZ, false);
+    this.updateFarHorizonBlocks(eyeX, eyeY, eyeZ, false);
+
+    const sunDir = computeSunDirection(this.effectiveSettings.sunElevation, this.effectiveSettings.sunAzimuth);
     const debrisPtr = this.wasm.get_debris_ptr();
     const debrisData = new Float32Array(this.wasm.memory.buffer, debrisPtr, 512 * 16);
+    const particlesCount = this.wasm.get_particles_count();
+    this.activeParticles = particlesCount;
+    const particlesPtr = this.wasm.get_particles_ptr();
+    const particlesData = new Float32Array(this.wasm.memory.buffer, particlesPtr, 1024 * 16);
 
     this.renderer.render({
       eyeX, eyeY, eyeZ,
       targetX, targetY, targetZ,
       time: this.simTime,
-      settings: this.settings,
+      settings: this.effectiveSettings,
       sunDir,
       beaconPos: this.beaconPos,
+      worldOriginM: [this.originCx * 3.2, this.originCz * 3.2],
+      originCx: this.originCx,
+      originCz: this.originCz,
+      chunkLods: this.chunkLods,
       debrisData,
       debrisCount: this.activeDebris,
+      particlesData,
+      particlesCount,
       targetVoxel: this.mode === 'playing' ? this.targetVoxel : null,
       audioVisSegments: this.audioVisSegments,
-      showAudioVis: this.mode === 'playing' && this.settings.visualizeAudioRays,
+      showAudioVis: this.mode === 'playing' && this.effectiveSettings.visualizeAudioRays,
+      showChunkBounds: this.effectiveSettings.showChunkBounds,
+      showCityBlocks: this.effectiveSettings.showCityBlocks,
+      showPhysicsBoxes: this.effectiveSettings.showPhysicsBoxes,
     });
 
     if (this.dirtyChunks.size > 0 || this.sunDirtyForCpuBake) {
@@ -793,22 +1097,37 @@ export class StrataGameController {
 
     const p = new Float32Array(this.wasm.memory.buffer, this.wasm.get_player_ptr(), 10);
     this.eyePos = [p[0], p[1], p[2]];
+    this.playerSpeed = Math.hypot(p[3], p[5]);
     const walkDist = p[7];
     this.voxelsEdited = Math.round(p[8] + p[9]);
 
     if (this.mode === 'playing' && walkDist - this.lastFootstepDist > 2.35) {
       this.lastFootstepDist = walkDist;
-      this.audio.playFootstep(this.settings);
+      this.audio.playFootstep(this.effectiveSettings);
     }
 
-    // Handle boulder smash chunks & debris impact sounds
+    // Handle infinite world chunk streaming + boulder smash chunks
+    const nextOcx = this.wasm.get_origin_cx();
+    const nextOcz = this.wasm.get_origin_cz();
+    const originChanged = nextOcx !== this.originCx || nextOcz !== this.originCz;
+    if (originChanged) {
+      this.originCx = nextOcx;
+      this.originCz = nextOcz;
+    }
+
     const prevDirty = this.dirtyChunks.size;
     this.collectDirtyChunksFromWasm();
-    if (this.dirtyChunks.size > prevDirty && this.renderer && this.pool) {
+    if ((originChanged || this.dirtyChunks.size > prevDirty) && this.renderer && this.pool) {
       const voxels = this.getWorldVoxelView();
       this.renderer.uploadVoxelGrid(voxels);
-      this.pool.syncWorld(voxels, this.seed);
-      this.trauma = Math.min(1.0, this.trauma + 0.25);
+      this.pool.syncWorld(voxels, this.seed, this.originCx, this.originCz);
+      if (originChanged) {
+        this.evaluateChunkLods(this.eyePos[0], this.eyePos[1], this.eyePos[2], true);
+        this.updateFarHorizonBlocks(this.eyePos[0], this.eyePos[1], this.eyePos[2], true);
+      } else {
+        this.trauma = Math.min(1.0, this.trauma + 0.25);
+        this.audio.notifyMusicEvent('explosion', 0.85);
+      }
     }
 
     const impCount = this.wasm.get_impact_events_count();
@@ -816,7 +1135,10 @@ export class StrataGameController {
       const impArr = new Float32Array(this.wasm.memory.buffer, this.wasm.get_impact_events_ptr(), impCount * 5);
       // Play top 2 strongest impacts per frame
       for (let i = 0; i < Math.min(2, impCount); i++) {
-        this.audio.playDebrisImpact(impArr[i * 5 + 3], this.settings);
+        this.audio.playDebrisImpact(impArr[i * 5 + 3], this.effectiveSettings);
+      }
+      if (impArr[3] > 0.45) {
+        this.audio.notifyMusicEvent('impact', impArr[3]);
       }
     }
 
@@ -840,32 +1162,206 @@ export class StrataGameController {
         this.placeVoxel = null;
       }
 
-      // Periodic async ray-traced acoustic update (~4Hz) + ambient beacon chime
-      if (nowMs - this.lastAudioTraceAt > 260) {
+      // Dynamic ray-traced acoustic update interval governed by audio quality
+      if (nowMs - this.lastAudioTraceAt > this.effectiveSettings.audioTraceIntervalMs) {
         void this.triggerAudioTrace();
       }
-      this.audio.maybePulseBeacon(this.simTime, this.settings);
+      this.audio.maybePulseBeacon(this.simTime, this.effectiveSettings);
+
+      // Update procedural adaptive music environment (~3Hz)
+      if (nowMs - this.lastMusicEnvAt > 320) {
+        this.lastMusicEnvAt = nowMs;
+        const nearWater = this.isNearWater(this.eyePos[0], this.eyePos[1], this.eyePos[2]);
+        this.audio.updateMusicEnvironment({
+          enclosure: this.audio.metrics.enclosure,
+          rt60: this.audio.metrics.rt60,
+          altitude: this.eyePos[1],
+          nearWater,
+          sunElevation: this.effectiveSettings.sunElevation,
+          flyMode: this.flyMode,
+          speed: this.playerSpeed,
+          activeDebris: this.activeDebris,
+        });
+      }
     }
+  }
+
+  private isNearWater(x: number, y: number, z: number): boolean {
+    if (!this.wasm || y > 12) return false;
+    const ix = Math.floor(x * 10);
+    const iz = Math.floor(z * 10);
+    for (let dz = -20; dz <= 20; dz += 20) {
+      for (let dx = -20; dx <= 20; dx += 20) {
+        for (let wy = 56; wy <= 64; wy += 4) {
+          if (this.wasm.sample_voxel_at(ix + dx, wy, iz + dz) === 10) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private updateFarHorizonBlocks(camX: number, camY: number, camZ: number, force: boolean): void {
+    if (!this.pool || !this.renderer || this.disposed) return;
+    const now = performance.now();
+    if (!force && now - this.lastFarEvalAt < 260) return;
+    this.lastFarEvalAt = now;
+
+    const viewDist = this.effectiveSettings.viewDistance;
+    if (!this.effectiveSettings.farHorizonEnabled) {
+      if (this.farBlockVerts.size > 0) {
+        this.farBlockVerts.clear();
+        this.renderer.uploadFarBlockMeshes([], new Set());
+      }
+      return;
+    }
+
+    const eff = this.effectiveSettings;
+    const maxR = viewDist + 48;
+    // Scale far-LOD ring distances proportionally to BOTH viewDistance AND lodQuality/lodCurve in 3D!
+    const curveMult =
+      eff.lodCurve === 'ultra_near'
+        ? 1.45
+        : eff.lodCurve === 'quality'
+          ? 1.25
+          : eff.lodCurve === 'performance'
+            ? 0.62
+            : 1.0;
+    const detailFactor = Math.min(1.0, Math.max(0.12, eff.lodQuality * curveMult));
+    const midHighR = Math.min(maxR, Math.max(48, viewDist * (0.20 + 0.52 * detailFactor)));
+    const farR = Math.min(maxR, Math.max(midHighR + 64, viewDist * (0.48 + 0.52 * detailFactor)));
+
+    const keepKeys = new Set<string>();
+    const covered32 = new Set<string>();
+    const missing: Array<{ job: FarBlockMeshJob; dist: number }> = [];
+
+    // Ring 1 & Ring 2: 32m blocks evaluated by 3D Euclidean distance from (camX, camY, camZ)
+    const bRadius = Math.ceil(farR / 32);
+    const centerBx = Math.floor(camX / 32);
+    const centerBz = Math.floor(camZ / 32);
+
+    for (let dbz = -bRadius; dbz <= bRadius; dbz++) {
+      for (let dbx = -bRadius; dbx <= bRadius; dbx++) {
+        const bx = centerBx + dbx;
+        const bz = centerBz + dbz;
+        const dist3d = Math.hypot(bx * 32 + 16 - camX, 12 - camY, bz * 32 + 16 - camZ);
+        if (dist3d > farR) continue;
+        const tier: 0 | 1 = dist3d <= midHighR ? 0 : 1;
+        const key = `${tier}:${bx},${bz}`;
+        keepKeys.add(key);
+        covered32.add(`${bx},${bz}`);
+        if (!this.farBlockVerts.has(key)) {
+          missing.push({ job: { key, bx, bz, tier }, dist: dist3d });
+        }
+      }
+    }
+
+    // Ring 3: 64m x 64m Ultra-Far super-blocks beyond farR out to 640m+!
+    if (maxR > farR) {
+      const sRadius = Math.ceil((maxR + 32) / 64);
+      const centerSx = Math.floor(camX / 64);
+      const centerSz = Math.floor(camZ / 64);
+      for (let dsz = -sRadius; dsz <= sRadius; dsz++) {
+        for (let dsx = -sRadius; dsx <= sRadius; dsx++) {
+          const sx = centerSx + dsx;
+          const sz = centerSz + dsz;
+          const dist3d = Math.hypot(sx * 64 + 32 - camX, 12 - camY, sz * 64 + 32 - camZ);
+          if (dist3d > maxR + 32) continue;
+          if (
+            covered32.has(`${sx * 2},${sz * 2}`) ||
+            covered32.has(`${sx * 2 + 1},${sz * 2}`) ||
+            covered32.has(`${sx * 2},${sz * 2 + 1}`) ||
+            covered32.has(`${sx * 2 + 1},${sz * 2 + 1}`)
+          ) {
+            continue;
+          }
+          const key = `2:${sx},${sz}`;
+          keepKeys.add(key);
+          if (!this.farBlockVerts.has(key)) {
+            missing.push({ job: { key, bx: sx, bz: sz, tier: 2 }, dist: dist3d });
+          }
+        }
+      }
+    }
+
+    // Prune out-of-range or tier-switched blocks immediately
+    let pruned = false;
+    for (const k of this.farBlockVerts.keys()) {
+      if (!keepKeys.has(k)) {
+        this.farBlockVerts.delete(k);
+        pruned = true;
+      }
+    }
+    if (pruned && missing.length === 0) {
+      this.renderer.uploadFarBlockMeshes([], keepKeys);
+      return;
+    }
+
+    if (missing.length === 0 || this.farMeshInFlight) return;
+
+    // Stream closest missing horizon blocks first (up to 40 per batch)
+    missing.sort((a, b) => a.dist - b.dist);
+    const batch = missing.slice(0, 40).map((m) => m.job);
+    this.farMeshInFlight = true;
+    const capturedSeed = this.seed;
+
+    void this.pool.meshFarBlocksParallel(batch).then((results) => {
+      this.farMeshInFlight = false;
+      if (this.disposed || !this.renderer || capturedSeed !== this.seed) return;
+      for (const r of results) {
+        if (keepKeys.has(r.key)) {
+          this.farBlockVerts.set(r.key, r.vertexCount);
+        }
+      }
+      this.renderer.uploadFarBlockMeshes(results, keepKeys);
+    });
   }
 
   private pushHudSnapshot(force: boolean): void {
     const now = performance.now();
     if (!force && now - this.lastHudPush < 120) return;
     this.lastHudPush = now;
+
+    let totalVertices = 0;
+    const lodCounts: [number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < 576; i++) {
+      const vc = this.chunkVertexCounts[i];
+      totalVertices += vc;
+      if (vc > 0) {
+        lodCounts[Math.min(5, this.chunkLods[i])]++;
+      }
+    }
+    for (const v of this.farBlockVerts.values()) {
+      totalVertices += v;
+    }
+
     this.onHudUpdate({
       ready: Boolean(this.renderer && this.wasm),
       error: null,
       backend: this.renderer?.backend ?? 'WebGL2 (Vertex-RT Fallback)',
+      gpuLabel: this.renderer?.gpuLabel ?? 'Detecting...',
+      detectedPreset: this.detectedPreset,
       usingSharedArrayBuffer: this.pool?.usingSharedArrayBuffer ?? false,
       activeThreads: this.pool?.threadCount ?? 0,
       fps: this.currentFps,
       seed: this.seed,
       voxelsEdited: this.voxelsEdited,
       activeDebris: this.activeDebris,
+      activeParticles: this.activeParticles,
+      totalVertices,
+      lodCounts,
+      playerPos: [this.eyePos[0], this.eyePos[1], this.eyePos[2]],
+      originCx: this.originCx,
+      originCz: this.originCz,
       flyMode: this.flyMode,
       pointerLocked: this.pointerLocked,
       targetHit: this.targetVoxel !== null,
       acoustic: this.audio.metrics,
+      audioOutput: this.audio.getOutputTelemetry(),
+      music: this.audio.music.status,
+      dynamicQuality: this.dynamicState,
+      effectiveSettings: this.effectiveSettings,
     });
   }
 

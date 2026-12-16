@@ -66,12 +66,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let sunTint = mix(vec3<f32>(1.0, 0.96, 0.86), vec3<f32>(1.0, 0.72, 0.40), goldenBlend);
   sky += sunTint * (mieGlow + sunDisc);
 
-  // Subtle procedural high-altitude cirrus bands when physical sky is active
-  if (u.sunDir.w > 0.5 && rayDir.y > 0.04) {
+  // Continuous procedural high-altitude cirrus bands scaled by skyDetail (0.0 .. 1.0)
+  let skyDetail = clamp(u.sunDir.w, 0.0, 1.0);
+  if (skyDetail > 0.05 && rayDir.y > 0.04) {
     let cloudUV = rayDir.xz / (rayDir.y + 0.18) * 1.4 + vec2<f32>(u.cameraPos.w * 0.008, u.cameraPos.w * 0.003);
     let w1 = sin(cloudUV.x * 1.7 + sin(cloudUV.y * 1.3)) * 0.5 + 0.5;
-    let w2 = sin(cloudUV.x * 3.9 - cloudUV.y * 2.7) * 0.5 + 0.5;
-    let cirrus = smoothstep(0.62, 0.92, w1 * 0.65 + w2 * 0.35) * smoothstep(0.04, 0.24, rayDir.y) * 0.22;
+    let w2 = select(0.5, sin(cloudUV.x * 3.9 - cloudUV.y * 2.7) * 0.5 + 0.5, skyDetail > 0.35);
+    let cirrus = smoothstep(0.62, 0.92, w1 * 0.65 + w2 * 0.35) * smoothstep(0.04, 0.24, rayDir.y) * (0.24 * skyDetail);
     sky = mix(sky, mix(vec3<f32>(0.98, 0.97, 0.95), sunTint, 0.35), cirrus);
   }
 

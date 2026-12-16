@@ -7,11 +7,13 @@ mod physics;
 mod world;
 
 use audio_rt::{AcousticSolver, AUDIO_METRICS_LEN};
-use mesher::mesh_chunk_into;
-use physics::PhysicsWorld;
+use mesher::{
+    mesh_brick_hybrid_into, mesh_chunk_hybrid_into, mesh_chunk_into, mesh_chunk_lod_into,
+    mesh_far_block_into, mesh_far_block_lod_into,
+};
+use physics::{PhysicsWorld, MAX_PARTICLES};
 use world::{
-    in_bounds, is_solid, raycast_dda, World, CHUNKS_X, CHUNKS_Z, MAT_AIR, MAT_BEDROCK, MAT_SLATE,
-    WORLD_VOL,
+    is_solid, raycast_dda, World, MAT_AIR, MAT_BEDROCK, MAT_SLATE, VOXEL_SCALE, WORLD_VOL,
 };
 
 struct EngineState {
@@ -67,9 +69,26 @@ pub extern "C" fn set_world_seed(seed: u32) {
 }
 
 #[no_mangle]
+pub extern "C" fn get_origin_cx() -> i32 {
+    state().world.origin_cx
+}
+
+#[no_mangle]
+pub extern "C" fn get_origin_cz() -> i32 {
+    state().world.origin_cz
+}
+
+#[no_mangle]
+pub extern "C" fn set_world_origin(cx: i32, cz: i32) {
+    let s = state();
+    s.world.origin_cx = cx;
+    s.world.origin_cz = cz;
+}
+
+#[no_mangle]
 pub extern "C" fn mesh_chunk(
-    cx: u32,
-    cz: u32,
+    cx: i32,
+    cz: i32,
     sun_x: f32,
     sun_y: f32,
     sun_z: f32,
@@ -77,13 +96,10 @@ pub extern "C" fn mesh_chunk(
     shadow_max_dist: f32,
 ) -> u32 {
     let s = state();
-    if (cx as usize) >= CHUNKS_X || (cz as usize) >= CHUNKS_Z {
-        return 0;
-    }
     mesh_chunk_into(
         &s.world,
-        cx as usize,
-        cz as usize,
+        cx,
+        cz,
         sun_x,
         sun_y,
         sun_z,
@@ -91,6 +107,107 @@ pub extern "C" fn mesh_chunk(
         shadow_max_dist,
         &mut s.mesh_scratch,
     ) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn mesh_chunk_lod(
+    cx: i32,
+    cz: i32,
+    lod: u32,
+    sun_x: f32,
+    sun_y: f32,
+    sun_z: f32,
+    bake_rt_shadows: u32,
+    shadow_max_dist: f32,
+) -> u32 {
+    let s = state();
+    mesh_chunk_lod_into(
+        &s.world,
+        cx,
+        cz,
+        lod,
+        sun_x,
+        sun_y,
+        sun_z,
+        bake_rt_shadows != 0,
+        shadow_max_dist,
+        &mut s.mesh_scratch,
+    ) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn mesh_chunk_hybrid(
+    cx: i32,
+    cz: i32,
+    lod: u32,
+    terrain_smooth: f32,
+    sun_x: f32,
+    sun_y: f32,
+    sun_z: f32,
+    bake_rt_shadows: u32,
+    shadow_max_dist: f32,
+) -> u32 {
+    let s = state();
+    mesh_chunk_hybrid_into(
+        &s.world,
+        cx,
+        cz,
+        lod,
+        terrain_smooth,
+        sun_x,
+        sun_y,
+        sun_z,
+        bake_rt_shadows != 0,
+        shadow_max_dist,
+        &mut s.mesh_scratch,
+    ) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn mesh_brick_hybrid(
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    lod: u32,
+    terrain_smooth: f32,
+    sun_x: f32,
+    sun_y: f32,
+    sun_z: f32,
+    bake_rt_shadows: u32,
+    shadow_max_dist: f32,
+) -> u32 {
+    let s = state();
+    mesh_brick_hybrid_into(
+        &s.world,
+        cx,
+        cy,
+        cz,
+        lod,
+        terrain_smooth,
+        sun_x,
+        sun_y,
+        sun_z,
+        bake_rt_shadows != 0,
+        shadow_max_dist,
+        &mut s.mesh_scratch,
+    ) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn mesh_far_block(bx: i32, bz: i32) -> u32 {
+    let s = state();
+    mesh_far_block_into(&s.world, bx, bz, &mut s.mesh_scratch) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn mesh_far_block_lod(bx: i32, bz: i32, tier: u32) -> u32 {
+    let s = state();
+    mesh_far_block_lod_into(&s.world, bx, bz, tier, &mut s.mesh_scratch) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn sample_voxel_at(x: i32, y: i32, z: i32) -> u32 {
+    state().world.get(x, y, z) as u32
 }
 
 #[no_mangle]
@@ -128,7 +245,7 @@ pub extern "C" fn get_raycast_ptr() -> *const f32 {
 #[no_mangle]
 pub extern "C" fn edit_voxel(x: i32, y: i32, z: i32, mat: u32) -> u32 {
     let s = state();
-    if y <= 0 || !in_bounds(x, y, z) {
+    if y <= 0 || !s.world.in_bounds(x, y, z) {
         return 0;
     }
     let prev = s.world.get(x, y, z);
@@ -139,36 +256,43 @@ pub extern "C" fn edit_voxel(x: i32, y: i32, z: i32, mat: u32) -> u32 {
     if prev == m {
         return 0;
     }
-    s.world.set(x, y, z, m);
+    s.world.set_edited(x, y, z, m);
     s.physics.mark_chunk_dirty(x, z);
 
     if m == MAT_AIR && is_solid(prev) {
         s.world.destroyed_count += 1;
-        // Spawn chisel shards
-        for _ in 0..4 {
-            let vx = (x as f32 + 0.5) - s.physics.player.x;
-            let vz = (z as f32 + 0.5) - s.physics.player.z;
+        let wx = (x as f32 + 0.5) * VOXEL_SCALE;
+        let wy = (y as f32 + 0.5) * VOXEL_SCALE;
+        let wz = (z as f32 + 0.5) * VOXEL_SCALE;
+        // Spawn true 10cm micro-voxel chisel shards (half_size = 0.045 -> 9cm)
+        for _ in 0..3 {
+            let vx = wx - s.physics.player.x;
+            let vz = wz - s.physics.player.z;
             let d = (vx * vx + vz * vz).sqrt().max(0.5);
             s.physics.spawn_debris(
-                x as f32 + 0.5,
-                y as f32 + 0.5,
-                z as f32 + 0.5,
-                -(vx / d) * 2.2,
-                3.2,
-                -(vz / d) * 2.2,
+                wx, wy, wz,
+                -(vx / d) * 1.8,
+                2.4,
+                -(vz / d) * 1.8,
                 prev,
-                0.24,
+                0.045,
                 false,
                 s.world.seed,
             );
         }
-        // Check immediate neighbors for small unsupported pieces
         let neighbors = [
             [x + 1, y, z], [x - 1, y, z], [x, y + 1, z], [x, y - 1, z], [x, y, z + 1], [x, y, z - 1],
         ];
         s.physics.collapse_unsupported(&mut s.world, &neighbors);
+        s.physics.spawn_burst_at(wx, wy, wz, 8, prev, false);
     } else if m != MAT_AIR {
         s.world.placed_count += 1;
+        s.physics.spawn_burst_at(
+            (x as f32 + 0.5) * VOXEL_SCALE,
+            (y as f32 + 0.5) * VOXEL_SCALE,
+            (z as f32 + 0.5) * VOXEL_SCALE,
+            6, m, m == 12,
+        );
     }
     1
 }
@@ -190,7 +314,7 @@ pub extern "C" fn launch_boulder(
         ox, oy, oz,
         dx * speed, dy * speed + 2.2, dz * speed,
         MAT_SLATE,
-        0.52,
+        0.36,
         true,
         s.world.seed,
     );
@@ -199,6 +323,21 @@ pub extern "C" fn launch_boulder(
 #[no_mangle]
 pub extern "C" fn set_debris_cap(cap: u32) {
     state().physics.max_active = (cap as usize).clamp(16, 512);
+}
+
+#[no_mangle]
+pub extern "C" fn set_particle_budget(cap: u32) {
+    state().physics.particle_budget = (cap as usize).min(MAX_PARTICLES);
+}
+
+#[no_mangle]
+pub extern "C" fn get_particles_ptr() -> *const f32 {
+    state().physics.particle_export_buf.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn get_particles_count() -> u32 {
+    state().physics.active_particle_count as u32
 }
 
 #[no_mangle]
@@ -232,7 +371,7 @@ pub extern "C" fn step_simulation(
     let s = state();
     let clamped_dt = dt.clamp(0.001, 0.05);
     s.physics.step_player(
-        &s.world,
+        &mut s.world,
         clamped_dt,
         move_fwd,
         move_right,
@@ -241,6 +380,7 @@ pub extern "C" fn step_simulation(
         sprint != 0,
     );
     s.physics.step_debris(&mut s.world, clamped_dt);
+    s.physics.step_particles(&s.world, clamped_dt);
 
     let p = &s.physics.player;
     s.player_out = [

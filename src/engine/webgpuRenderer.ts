@@ -13,19 +13,33 @@ import {
   type RenderFrameInput,
   type StrataRenderer,
 } from './rendererTypes';
-import type { ChunkMeshResult } from './workerPool';
+import { DEBUG_RENDER_MODE_INDEX } from './settings';
+import type { ChunkMeshResult, FarBlockMeshResult } from './workerPool';
 
 interface ChunkGpuBuffer {
   buffer: GPUBuffer | null;
   vertexCount: number;
   capacityBytes: number;
+  cx: number;
+  cy: number;
+  cz: number;
 }
 
-const MAX_LINE_VERTS = 420;
+interface FarBlockGpuBuffer {
+  buffer: GPUBuffer | null;
+  vertexCount: number;
+  capacityBytes: number;
+  bx: number;
+  bz: number;
+  tier: number;
+}
+
+const MAX_LINE_VERTS = 4096;
 
 export class WebGpuStrataRenderer implements StrataRenderer {
   public readonly backend = 'WebGPU (WGSL Ray-Traced)' as const;
-  public readonly isSoftware = false;
+  public readonly gpuLabel: string;
+  public readonly isSoftware: boolean;
   public readonly needsCpuShadowBake = false;
 
   private canvas: HTMLCanvasElement;
@@ -53,6 +67,7 @@ export class WebGpuStrataRenderer implements StrataRenderer {
 
   // Geometry Buffers
   private chunks: ChunkGpuBuffer[];
+  private farBlocks = new Map<string, FarBlockGpuBuffer>();
   private unitCubeBuffer: GPUBuffer;
   private debrisInstanceBuffer: GPUBuffer;
   private lineVertexBuffer: GPUBuffer;
@@ -62,7 +77,7 @@ export class WebGpuStrataRenderer implements StrataRenderer {
   private viewMat = new Float32Array(16);
   private vpMat = new Float32Array(16);
   private invVpMat = new Float32Array(16);
-  private frameUniformData = new Float32Array(32); // 128 bytes
+  private frameUniformData = new Float32Array(36); // 144 bytes
   private skyUniformData = new Float32Array(24);   // 96 bytes
   private lineScratch = new Float32Array(MAX_LINE_VERTS * 7);
 
@@ -71,30 +86,37 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     device: GPUDevice,
     context: GPUCanvasContext,
     format: GPUTextureFormat,
+    gpuLabel: string,
+    isSoftware: boolean,
   ) {
     this.canvas = canvas;
     this.device = device;
     this.context = context;
     this.format = format;
+    this.gpuLabel = gpuLabel;
+    this.isSoftware = isSoftware;
 
-    this.chunks = Array.from({ length: 36 }, () => ({
+    this.chunks = Array.from({ length: 576 }, () => ({
       buffer: null,
       vertexCount: 0,
       capacityBytes: 0,
+      cx: 0,
+      cy: 0,
+      cz: 0,
     }));
 
     // 1. Uniform & Storage buffers
     this.frameUniformBuffer = device.createBuffer({
-      size: 128,
+      size: 144,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.skyUniformBuffer = device.createBuffer({
       size: 96,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    // 96 * 48 * 96 = 442,368 bytes (exact multiple of 4 bytes)
+    // 256 * 288 * 256 = 18,874,368 bytes (10cm micro-voxel grid, exact multiple of 4 bytes)
     this.voxelStorageBuffer = device.createBuffer({
-      size: 96 * 48 * 96,
+      size: 256 * 288 * 256,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
@@ -107,7 +129,7 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     device.queue.writeBuffer(this.unitCubeBuffer, 0, cubeData.buffer, cubeData.byteOffset, cubeData.byteLength);
 
     this.debrisInstanceBuffer = device.createBuffer({
-      size: 512 * 16 * 4,
+      size: (512 + 1024) * 16 * 4,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     });
     this.lineVertexBuffer = device.createBuffer({
@@ -269,6 +291,13 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     try {
       const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
       if (!adapter) return null;
+      const info = adapter.info;
+      const parts = [info?.vendor, info?.architecture, info?.device, info?.description]
+        .filter((s): s is string => Boolean(s && s.trim()));
+      const gpuLabel = parts.join(' ').trim() || 'WebGPU Adapter';
+      const isSoftware =
+        Boolean(adapter.isFallbackAdapter) ||
+        /swiftshader|llvmpipe|softpipe|basic render|software/i.test(gpuLabel);
       const device = await adapter.requestDevice();
       const context = canvas.getContext('webgpu') as GPUCanvasContext | null;
       if (!context) return null;
@@ -278,7 +307,7 @@ export class WebGpuStrataRenderer implements StrataRenderer {
         format,
         alphaMode: 'opaque',
       });
-      return new WebGpuStrataRenderer(canvas, device, context, format);
+      return new WebGpuStrataRenderer(canvas, device, context, format, gpuLabel, isSoftware);
     } catch {
       return null;
     }
@@ -309,15 +338,18 @@ export class WebGpuStrataRenderer implements StrataRenderer {
       0,
       voxels.buffer,
       voxels.byteOffset,
-      Math.min(voxels.byteLength, 96 * 48 * 96),
+      Math.min(voxels.byteLength, 256 * 288 * 256),
     );
   }
 
   public uploadChunkMeshes(chunks: ChunkMeshResult[]): void {
     for (const c of chunks) {
-      const idx = c.cx + c.cz * 6;
+      const idx = c.slot;
       if (idx < 0 || idx >= this.chunks.length) continue;
       const slot = this.chunks[idx];
+      slot.cx = c.cx;
+      slot.cy = c.cy ?? 0;
+      slot.cz = c.cz;
       const byteLen = c.data.byteLength;
       slot.vertexCount = c.vertexCount;
       if (byteLen === 0 || c.vertexCount === 0) {
@@ -336,12 +368,47 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     }
   }
 
+  public uploadFarBlockMeshes(blocks: FarBlockMeshResult[], keepKeys: Set<string>): void {
+    for (const [k, entry] of this.farBlocks) {
+      if (!keepKeys.has(k)) {
+        entry.buffer?.destroy();
+        this.farBlocks.delete(k);
+      }
+    }
+    for (const b of blocks) {
+      if (!keepKeys.has(b.key)) continue;
+      const byteLen = b.data.byteLength;
+      let entry = this.farBlocks.get(b.key);
+      if (!entry) {
+        entry = { buffer: null, vertexCount: 0, capacityBytes: 0, bx: b.bx, bz: b.bz, tier: b.tier };
+        this.farBlocks.set(b.key, entry);
+      }
+      entry.bx = b.bx;
+      entry.bz = b.bz;
+      entry.tier = b.tier;
+      entry.vertexCount = b.vertexCount;
+      if (byteLen === 0 || b.vertexCount === 0) continue;
+      if (!entry.buffer || entry.capacityBytes < byteLen) {
+        entry.buffer?.destroy();
+        const alloc = Math.max(byteLen, 16384);
+        entry.buffer = this.device.createBuffer({
+          size: alloc,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        entry.capacityBytes = alloc;
+      }
+      this.device.queue.writeBuffer(entry.buffer, 0, b.data.buffer, b.data.byteOffset, byteLen);
+    }
+  }
+
   public render(frame: RenderFrameInput): void {
     if (!this.depthTexture) return;
     const aspect = this.width / Math.max(1, this.height);
     const fovRad = (frame.settings.fov * Math.PI) / 180;
 
-    mat4Perspective(this.projMat, fovRad, aspect, 0.12, 220.0, true);
+    const viewDist = Math.max(18, frame.settings.viewDistance);
+    const farPlane = Math.max(260.0, (viewDist + Math.max(0, frame.eyeY - 20) * 2.0) * 1.45);
+    mat4Perspective(this.projMat, fovRad, aspect, 0.12, farPlane, true);
     mat4LookAt(
       this.viewMat,
       frame.eyeX, frame.eyeY, frame.eyeZ,
@@ -350,9 +417,8 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     mat4Multiply(this.vpMat, this.projMat, this.viewMat);
     mat4Invert(this.invVpMat, this.vpMat);
 
-    const aoCode =
-      frame.settings.aoMode === 'off' ? 0 : frame.settings.aoMode === 'vertex' ? 1 : 2;
-    const skyPhys = frame.settings.skyQuality === 'physical' ? 1 : 0;
+    const aoStrength = frame.settings.aoStrength;
+    const skyDetail = frame.settings.skyDetail;
 
     // Frame uniforms
     this.frameUniformData.set(this.vpMat, 0);
@@ -366,12 +432,16 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     this.frameUniformData[23] = frame.settings.rtShadowDistance;
     this.frameUniformData[24] = frame.settings.rtShadowSamples;
     this.frameUniformData[25] = frame.settings.rtGiRays;
-    this.frameUniformData[26] = aoCode;
-    this.frameUniformData[27] = skyPhys;
+    this.frameUniformData[26] = aoStrength;
+    this.frameUniformData[27] = skyDetail;
     this.frameUniformData[28] = frame.beaconPos[0];
     this.frameUniformData[29] = frame.beaconPos[1];
     this.frameUniformData[30] = frame.beaconPos[2];
-    this.frameUniformData[31] = 1.0;
+    this.frameUniformData[31] = frame.settings.surfaceDetail;
+    this.frameUniformData[32] = frame.worldOriginM[0];
+    this.frameUniformData[33] = frame.worldOriginM[1];
+    this.frameUniformData[34] = DEBUG_RENDER_MODE_INDEX[frame.settings.debugRenderMode] ?? 0;
+    this.frameUniformData[35] = viewDist;
     this.device.queue.writeBuffer(this.frameUniformBuffer, 0, this.frameUniformData);
 
     // Sky uniforms
@@ -379,15 +449,17 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     this.skyUniformData[16] = frame.sunDir[0];
     this.skyUniformData[17] = frame.sunDir[1];
     this.skyUniformData[18] = frame.sunDir[2];
-    this.skyUniformData[19] = skyPhys;
+    this.skyUniformData[19] = skyDetail;
     this.skyUniformData[20] = frame.eyeX;
     this.skyUniformData[21] = frame.eyeY;
     this.skyUniformData[22] = frame.eyeZ;
     this.skyUniformData[23] = frame.time;
     this.device.queue.writeBuffer(this.skyUniformBuffer, 0, this.skyUniformData);
 
-    // Upload active debris
+    // Upload active debris + zero-texture voxel particles into combined instanced buffer
     const debrisCount = Math.min(512, frame.debrisCount);
+    const particlesCount = Math.min(1024, frame.particlesCount);
+    const totalInstances = debrisCount + particlesCount;
     if (debrisCount > 0) {
       this.device.queue.writeBuffer(
         this.debrisInstanceBuffer,
@@ -397,15 +469,31 @@ export class WebGpuStrataRenderer implements StrataRenderer {
         debrisCount * 16 * 4,
       );
     }
+    if (particlesCount > 0) {
+      this.device.queue.writeBuffer(
+        this.debrisInstanceBuffer,
+        debrisCount * 16 * 4,
+        frame.particlesData.buffer,
+        frame.particlesData.byteOffset,
+        particlesCount * 16 * 4,
+      );
+    }
 
-    // Build & upload overlay lines (target highlight + beacon + acoustic ray visualizer)
-    const lineVerts = buildOverlayLines(
-      this.lineScratch,
-      frame.targetVoxel,
-      frame.beaconPos,
-      frame.audioVisSegments,
-      frame.showAudioVis,
-    );
+    // Build & upload overlay lines (target highlight + beacon + acoustic rays + chunk/city/physics debug)
+    const lineVerts = buildOverlayLines(this.lineScratch, {
+      targetVoxel: frame.targetVoxel,
+      beaconPos: frame.beaconPos,
+      audioVisSegments: frame.audioVisSegments,
+      showAudioVis: frame.showAudioVis,
+      showChunkBounds: frame.showChunkBounds,
+      showCityBlocks: frame.showCityBlocks,
+      showPhysicsBoxes: frame.showPhysicsBoxes,
+      originCx: frame.originCx,
+      originCz: frame.originCz,
+      chunkLods: frame.chunkLods,
+      debrisData: frame.debrisData,
+      debrisCount,
+    });
     if (lineVerts > 0) {
       this.device.queue.writeBuffer(
         this.lineVertexBuffer,
@@ -440,23 +528,45 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     pass.setBindGroup(0, this.skyBindGroup);
     pass.draw(3, 1, 0, 0);
 
-    // 2. Ray-Traced Zero-Texture Voxel Chunks Pass
+    // 2. Ray-Traced Zero-Texture Voxel 3D Octree Bricks Pass (8x9x8 = 576 bricks, culled by 3D distance!)
     pass.setPipeline(this.voxelPipeline);
     pass.setBindGroup(0, this.voxelBindGroup);
+    const nearCullR = viewDist + 8.0;
     for (const c of this.chunks) {
       if (c.buffer && c.vertexCount > 0) {
-        pass.setVertexBuffer(0, c.buffer);
-        pass.draw(c.vertexCount, 1, 0, 0);
+        const d3 = Math.hypot(
+          c.cx * 3.2 + 1.6 - frame.eyeX,
+          c.cy * 3.2 + 1.6 - frame.eyeY,
+          c.cz * 3.2 + 1.6 - frame.eyeZ,
+        );
+        if (d3 <= nearCullR) {
+          pass.setVertexBuffer(0, c.buffer);
+          pass.draw(c.vertexCount, 1, 0, 0);
+        }
+      }
+    }
+    // 2b. Far-Horizon Procedural Clipmap Blocks (3 tiers: 32m Mid-High, 32m Far, 64m Ultra-Far out to 640m!)
+    if (frame.settings.farHorizonEnabled && this.farBlocks.size > 0) {
+      const farCullR = viewDist + 64.0;
+      for (const fb of this.farBlocks.values()) {
+        if (fb.buffer && fb.vertexCount > 0) {
+          const span = fb.tier >= 2 ? 64 : 32;
+          const d = Math.hypot(fb.bx * span + span * 0.5 - frame.eyeX, fb.bz * span + span * 0.5 - frame.eyeZ);
+          if (d <= farCullR) {
+            pass.setVertexBuffer(0, fb.buffer);
+            pass.draw(fb.vertexCount, 1, 0, 0);
+          }
+        }
       }
     }
 
-    // 3. Dynamic Physics Debris Pass
-    if (debrisCount > 0) {
+    // 3. Dynamic Physics Debris & Zero-Texture Particles Pass
+    if (totalInstances > 0) {
       pass.setPipeline(this.debrisPipeline);
       pass.setBindGroup(0, this.debrisBindGroup);
       pass.setVertexBuffer(0, this.unitCubeBuffer);
       pass.setVertexBuffer(1, this.debrisInstanceBuffer);
-      pass.draw(36, debrisCount, 0, 0);
+      pass.draw(36, totalInstances, 0, 0);
     }
 
     // 4. Target Reticle Box & Live Acoustic Ray Visualizer Pass
@@ -490,6 +600,10 @@ export class WebGpuStrataRenderer implements StrataRenderer {
     for (const c of this.chunks) {
       c.buffer?.destroy();
     }
+    for (const fb of this.farBlocks.values()) {
+      fb.buffer?.destroy();
+    }
+    this.farBlocks.clear();
     this.device.destroy();
   }
 }
